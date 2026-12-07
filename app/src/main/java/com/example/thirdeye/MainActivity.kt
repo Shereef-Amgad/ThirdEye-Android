@@ -22,6 +22,7 @@ import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RectF
+import android.location.Geocoder
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
@@ -50,6 +51,8 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import org.tensorflow.lite.Interpreter
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.FileInputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -65,10 +68,17 @@ import kotlin.math.sin
 
 data class Detection(
     val rectNorm: RectF, // normalized 0..1 in upright camera frame
+    val midX: Float,
     val areaFrac: Float,
     val zone: String,     // "left", "center", "right"
     val label: String,
     val conf: Float
+)
+
+data class SavedSpot(
+    val name: String,
+    val lat: Double,
+    val lon: Double
 )
 
 class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
@@ -79,11 +89,15 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         val BUTTON_UUID: UUID  = UUID.fromString("6e400003-b5a3-f393-e0a9-e50e24dcca9e")
         val CCCD_UUID: UUID    = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
-        private const val MODEL_FILE = "yolov8n.tflite"
+        // Switch between "yolov8s.tflite" and "yolov8n.tflite" in assets/
+        private const val MODEL_FILE = "yolov8s.tflite"
         private const val LABELS_FILE = "labels.txt"
         private const val IMG_SIZE = 416
         private const val NUM_CLASSES = 80
         private const val NUM_BOXES = 3549
+
+        private const val PREFS_NAME = "thirdeye_prefs"
+        private const val KEY_SPOTS = "saved_spots_json"
 
         // Detection & warning settings
         private const val CONF_THRESHOLD = 0.40f
@@ -112,6 +126,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private val handler = Handler(Looper.getMainLooper())
     private val analysisExecutor = Executors.newSingleThreadExecutor()
     private val audioExecutor = Executors.newSingleThreadExecutor()
+    private val geoExecutor = Executors.newSingleThreadExecutor()
 
     // BLE state
     private var btAdapter: BluetoothAdapter? = null
@@ -123,13 +138,16 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var connectionState = "Waiting for permissions..."
     private var distanceCm: Float? = null
     private var distanceText = "-- cm"
-    private var modeText = "Mode 1"
+    private var currentMode = 1
+    private var modeText = "M1:Walk"
 
-    // GPS state
+    // GPS & Saved Spots state
     private var locationManager: LocationManager? = null
     private var gpsTracking = false
     private var currentLocation: Location? = null
     private var gpsText = "GPS: waiting..."
+    private var addressSummary: String? = null
+    private val savedSpots = mutableListOf<SavedSpot>()
 
     // YOLO / TFLite state
     private var interpreter: Interpreter? = null
@@ -140,7 +158,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var latestDetections: List<Detection> = emptyList()
     private var inferMs: Float = 0f
 
-    // TTS & Warning state (speaks every 5 seconds)
+    // TTS & Warning state (speaks every 5 seconds unless muted in Mode 4)
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private val recentCenterHits = ArrayDeque<Boolean>()
@@ -158,6 +176,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 location.accuracy
             )
             updateHud()
+            reverseGeocodeAsync(location)
         }
 
         @Deprecated("Deprecated in Android")
@@ -200,6 +219,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        loadSavedSpots()
+
         val root = FrameLayout(this)
         previewView = PreviewView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
@@ -215,7 +236,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             )
         }
         hudText = TextView(this).apply {
-            textSize = 14f
+            textSize = 13.5f
             setTextColor(Color.WHITE)
             setBackgroundColor(0xBB111111.toInt())
             setPadding(24, 18, 24, 18)
@@ -260,7 +281,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun speakNow(text: String) {
+    private fun speakNow(text: String, force: Boolean = false) {
+        if (!force && currentMode == 4) return // Mode 4 = Beeps-only / mute TTS
         val engine = tts ?: return
         if (!ttsReady) return
         engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, "thirdeye_${System.currentTimeMillis()}")
@@ -281,6 +303,114 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         } catch (e: Exception) {
             connectionState = "Model load error: ${e.message}"
             updateHud()
+        }
+    }
+
+    // ================= SAVED SPOTS & GEOCODING =================
+    private fun loadSavedSpots() {
+        savedSpots.clear()
+        val raw = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString(KEY_SPOTS, null) ?: return
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                savedSpots.add(
+                    SavedSpot(
+                        name = obj.optString("name", "Spot ${i + 1}"),
+                        lat = obj.getDouble("lat"),
+                        lon = obj.getDouble("lon")
+                    )
+                )
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun persistSavedSpots() {
+        val arr = JSONArray()
+        for (spot in savedSpots) {
+            arr.put(
+                JSONObject().apply {
+                    put("name", spot.name)
+                    put("lat", spot.lat)
+                    put("lon", spot.lon)
+                }
+            )
+        }
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putString(KEY_SPOTS, arr.toString()).apply()
+    }
+
+    private fun saveCurrentSpot() {
+        val loc = currentLocation
+        if (loc == null) {
+            speakNow("No GPS fix yet to save spot")
+            return
+        }
+        val spotName = "Spot ${savedSpots.size + 1}"
+        savedSpots.add(SavedSpot(spotName, loc.latitude, loc.longitude))
+        persistSavedSpots()
+        updateHud()
+        speakNow("Saved $spotName")
+    }
+
+    private fun announceLocationAndNearestSpot() {
+        val loc = currentLocation
+        if (loc == null) {
+            speakNow("GPS location not available yet")
+            return
+        }
+        val placePart = addressSummary ?: String.format(
+            Locale.US,
+            "latitude %.4f, longitude %.4f",
+            loc.latitude,
+            loc.longitude
+        )
+        val spot = savedSpots.lastOrNull()
+        val spotPart = if (spot != null) {
+            val spotLoc = Location("spot").apply {
+                latitude = spot.lat
+                longitude = spot.lon
+            }
+            val meters = loc.distanceTo(spotLoc).toInt()
+            val bearing = loc.bearingTo(spotLoc)
+            val dir = bearingToCardinal(bearing)
+            ". ${spot.name} is $meters meters $dir"
+        } else {
+            ""
+        }
+        speakNow("Location: $placePart$spotPart")
+    }
+
+    private fun bearingToCardinal(bearingDeg: Float): String {
+        val norm = ((bearingDeg % 360f) + 360f) % 360f
+        return when {
+            norm < 22.5f || norm >= 337.5f -> "north"
+            norm < 67.5f -> "northeast"
+            norm < 112.5f -> "east"
+            norm < 157.5f -> "southeast"
+            norm < 202.5f -> "south"
+            norm < 247.5f -> "southwest"
+            norm < 292.5f -> "west"
+            else -> "northwest"
+        }
+    }
+
+    private fun reverseGeocodeAsync(location: Location) {
+        if (!Geocoder.isPresent()) return
+        geoExecutor.execute {
+            try {
+                val geocoder = Geocoder(this, Locale.getDefault())
+                @Suppress("DEPRECATION")
+                val list = geocoder.getFromLocation(location.latitude, location.longitude, 1)
+                val addr = list?.firstOrNull()
+                if (addr != null) {
+                    val street = addr.thoroughfare ?: addr.subLocality ?: addr.locality
+                    val city = addr.locality ?: addr.subAdminArea
+                    addressSummary = listOfNotNull(street, city).distinct().joinToString(", ").ifBlank { null }
+                    updateHud()
+                }
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -308,6 +438,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         handler.removeCallbacksAndMessages(null)
         analysisExecutor.shutdown()
         audioExecutor.shutdown()
+        geoExecutor.shutdown()
         tts?.stop()
         tts?.shutdown()
         interpreter?.close()
@@ -480,7 +611,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun decodeYolov8Output(out: Array<FloatArray>): List<Detection> {
-        // LiteRT YOLOv8 output [84][3549]: cx, cy, w, h are already normalized 0..1
+        // LiteRT YOLOv8 output [84][3549]: cx, cy, w, h are normalized 0..1
         val candidates = ArrayList<Detection>()
         for (i in 0 until NUM_BOXES) {
             var bestScore = 0f
@@ -507,14 +638,14 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             val areaFrac = max(0f, x2 - x1) * max(0f, y2 - y1)
             if (areaFrac < MIN_AREA_FRAC) continue
 
-            val midX = (x1 + x2) / 2f
+            val midX = ((x1 + x2) / 2f).coerceIn(0f, 1f)
             val zone = when {
                 midX < CENTER_MIN_X -> "left"
                 midX > CENTER_MAX_X -> "right"
                 else -> "center"
             }
             val label = labels.getOrElse(bestClass) { "object" }
-            candidates.add(Detection(RectF(x1, y1, x2, y2), areaFrac, zone, label, bestScore))
+            candidates.add(Detection(RectF(x1, y1, x2, y2), midX, areaFrac, zone, label, bestScore))
         }
 
         candidates.sortByDescending { it.conf }
@@ -545,17 +676,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         val now = System.currentTimeMillis()
         val dist = distanceCm
 
-        // Proximity beep schedule matching Python beepTick()
-        if (dist != null && dist in 0f..BEEP_MAX_CM) {
-            val t = ((dist - BEEP_MIN_CM) / (BEEP_MAX_CM - BEEP_MIN_CM)).coerceIn(0f, 1f)
-            val interval = BEEP_FAST_MS + (t * (BEEP_SLOW_MS - BEEP_FAST_MS)).toLong()
-            if (now - lastBeepMs >= interval) {
-                lastBeepMs = now
-                val freq = if (dist < URGENT_CM) 1320 else 880
-                playTone(freq, 70)
-            }
-        }
-
         val centerDet = detections.firstOrNull { it.zone == "center" }
         val confirmedClose = dist != null && dist < CLOSE_DIST_CM
         val centerValid = centerDet != null && (confirmedClose || centerDet.areaFrac >= CENTER_ALONE_MIN_AREA)
@@ -571,8 +691,22 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             detections.firstOrNull { it.zone != "center" }
         }
 
-        // Speak every 5 seconds
-        if (now - lastSpokenMs >= SPEAK_INTERVAL_MS) {
+        // Spatial stereo pan (0.0 = full left, 0.5 = center, 1.0 = full right)
+        val panX = activeDet?.midX ?: 0.5f
+
+        // Proximity beep schedule with headphone stereo panning
+        if (dist != null && dist in 0f..BEEP_MAX_CM) {
+            val t = ((dist - BEEP_MIN_CM) / (BEEP_MAX_CM - BEEP_MIN_CM)).coerceIn(0f, 1f)
+            val interval = BEEP_FAST_MS + (t * (BEEP_SLOW_MS - BEEP_FAST_MS)).toLong()
+            if (now - lastBeepMs >= interval) {
+                lastBeepMs = now
+                val freq = if (dist < URGENT_CM) 1320 else 880
+                playSpatialTone(freq, 70, panX)
+            }
+        }
+
+        // Speak every 5 seconds in walking/detection mode
+        if (currentMode == 1 && now - lastSpokenMs >= SPEAK_INTERVAL_MS) {
             val phrase = if (activeDet != null) {
                 val dirPhrase = when (activeDet.zone) {
                     "left" -> "${activeDet.label} on the left"
@@ -588,17 +722,26 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun playTone(freqHz: Int, durationMs: Int) {
+    private fun playSpatialTone(freqHz: Int, durationMs: Int, panNorm: Float) {
         audioExecutor.execute {
             try {
+                val clampedPan = panNorm.coerceIn(0f, 1f)
+                // Smooth equal-power-style stereo gains for left (0.0) to right (1.0)
+                val leftGain = (1f - clampedPan * 0.85f).coerceIn(0.15f, 1.0f) * 0.25f
+                val rightGain = (0.15f + clampedPan * 0.85f).coerceIn(0.15f, 1.0f) * 0.25f
+
                 val sampleRate = 22050
                 val numSamples = (sampleRate * durationMs) / 1000
-                val samples = ShortArray(numSamples)
+                val stereoSamples = ShortArray(numSamples * 2)
+
                 for (i in 0 until numSamples) {
                     val angle = 2.0 * PI * i * freqHz / sampleRate
                     val env = 1.0 - (i.toDouble() / numSamples)
-                    samples[i] = (sin(angle) * Short.MAX_VALUE * 0.25 * env).toInt().toShort()
+                    val wave = sin(angle) * Short.MAX_VALUE * env
+                    stereoSamples[i * 2] = (wave * leftGain).toInt().toShort()
+                    stereoSamples[i * 2 + 1] = (wave * rightGain).toInt().toShort()
                 }
+
                 val track = AudioTrack.Builder()
                     .setAudioAttributes(
                         AudioAttributes.Builder()
@@ -610,19 +753,40 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                         AudioFormat.Builder()
                             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                             .setSampleRate(sampleRate)
-                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                             .build()
                     )
-                    .setBufferSizeInBytes(samples.size * 2)
+                    .setBufferSizeInBytes(stereoSamples.size * 2)
                     .setTransferMode(AudioTrack.MODE_STATIC)
                     .build()
-                track.write(samples, 0, samples.size)
+                track.write(stereoSamples, 0, stereoSamples.size)
                 track.play()
                 Thread.sleep((durationMs + 25).toLong())
                 track.stop()
                 track.release()
             } catch (_: Exception) {
             }
+        }
+    }
+
+    private fun applyButtonMode(rawMode: Int) {
+        currentMode = when (rawMode) {
+            1, 2, 3, 4 -> rawMode
+            else -> ((rawMode - 1).mod(4)) + 1
+        }
+        modeText = when (currentMode) {
+            1 -> "M1:Walk"
+            2 -> "M2:Locate"
+            3 -> "M3:SaveSpot"
+            else -> "M4:BeepsOnly"
+        }
+        updateHud()
+
+        when (currentMode) {
+            1 -> speakNow("Walk mode")
+            2 -> announceLocationAndNearestSpot()
+            3 -> saveCurrentSpot()
+            4 -> speakNow("Beeps only mode", force = true)
         }
     }
 
@@ -634,10 +798,14 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             } else {
                 "none"
             }
+            val spotSummary = savedSpots.lastOrNull()?.let { " | Saved: ${it.name}" } ?: ""
             hudText.text = buildString {
-                append("BLE: $connectionState | Dist: $distanceText | $modeText")
+                append("BLE: $connectionState | Dist: $distanceText | $modeText$spotSummary")
                 append("\nYOLO (${inferMs.toInt()} ms): $detSummary")
                 append("\n$gpsText")
+                if (addressSummary != null) {
+                    append(" — $addressSummary")
+                }
             }
         }
     }
@@ -783,8 +951,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             BUTTON_UUID -> {
                 if (bytes.isNotEmpty()) {
                     val mode = bytes[0].toInt() and 0xFF
-                    modeText = "Mode $mode"
-                    updateHud()
+                    runOnUiThread { applyButtonMode(mode) }
                 }
             }
         }
