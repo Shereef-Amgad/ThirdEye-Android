@@ -15,6 +15,7 @@ import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -34,7 +35,11 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.util.Size
 import android.view.Gravity
 import android.view.View
@@ -50,9 +55,9 @@ import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
-import org.tensorflow.lite.Interpreter
 import org.json.JSONArray
 import org.json.JSONObject
+import org.tensorflow.lite.Interpreter
 import java.io.FileInputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -107,9 +112,10 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         private const val CENTER_MAX_X = 0.72f
         private const val CENTER_ALONE_MIN_AREA = 0.10f
 
+        private const val WALL_DIST_CM = 45.0f
         private const val CLOSE_DIST_CM = 150.0f
         private const val URGENT_CM = 80.0f
-        private const val SPEAK_INTERVAL_MS = 5000L
+        private const val SPEAK_INTERVAL_MS = 2000L
         private const val CONFIRM_WINDOW = 4
         private const val CONFIRM_HITS = 3
 
@@ -158,9 +164,12 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var latestDetections: List<Detection> = emptyList()
     private var inferMs: Float = 0f
 
-    // TTS & Warning state (speaks every 5 seconds unless muted in Mode 4)
+    // TTS & Voice Command state
     private var tts: TextToSpeech? = null
     private var ttsReady = false
+    private var speechRecognizer: SpeechRecognizer? = null
+    private var listeningForVoice = false
+    private var voiceStatusText = "Voice: idle"
     private val recentCenterHits = ArrayDeque<Boolean>()
     private var lastSpokenMs: Long = 0L
     private var lastBeepMs: Long = 0L
@@ -198,6 +207,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         get() {
             val list = mutableListOf(
                 Manifest.permission.CAMERA,
+                Manifest.permission.RECORD_AUDIO,
                 Manifest.permission.ACCESS_FINE_LOCATION,
                 Manifest.permission.ACCESS_COARSE_LOCATION
             )
@@ -236,7 +246,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             )
         }
         hudText = TextView(this).apply {
-            textSize = 13.5f
+            textSize = 13f
             setTextColor(Color.WHITE)
             setBackgroundColor(0xBB111111.toInt())
             setPadding(24, 18, 24, 18)
@@ -269,10 +279,23 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             if (langResult == TextToSpeech.LANG_MISSING_DATA || langResult == TextToSpeech.LANG_NOT_SUPPORTED) {
                 engine?.language = Locale.getDefault()
             }
-            engine?.setSpeechRate(1.05f)
+            engine?.setSpeechRate(1.1f)
+            engine?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(utteranceId: String?) {
+                }
+
+                override fun onDone(utteranceId: String?) {
+                    handler.postDelayed({ startVoiceCommandListening() }, 300L)
+                }
+
+                @Deprecated("Deprecated in Android")
+                override fun onError(utteranceId: String?) {
+                    handler.postDelayed({ startVoiceCommandListening() }, 300L)
+                }
+            })
             ttsReady = true
             lastSpokenMs = System.currentTimeMillis()
-            speakNow("Third eye ready")
+            speakNow("Third eye ready", force = true)
         } else {
             runOnUiThread {
                 connectionState = "TTS err $status"
@@ -285,7 +308,115 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (!force && currentMode == 4) return // Mode 4 = Beeps-only / mute TTS
         val engine = tts ?: return
         if (!ttsReady) return
+        stopVoiceCommandListening()
         engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, "thirdeye_${System.currentTimeMillis()}")
+    }
+
+    // ================= SPEECH-TO-TEXT MODE & GPS COMMANDS =================
+    private fun setupSpeechRecognizerIfNeeded() {
+        if (speechRecognizer != null || !SpeechRecognizer.isRecognitionAvailable(this)) return
+        speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+            setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) {
+                    voiceStatusText = "Voice: listening"
+                    updateHud()
+                }
+
+                override fun onBeginningOfSpeech() {}
+                override fun onRmsChanged(rmsdB: Float) {}
+                override fun onBufferReceived(buffer: ByteArray?) {}
+                override fun onEndOfSpeech() {
+                    listeningForVoice = false
+                }
+
+                override fun onError(error: Int) {
+                    listeningForVoice = false
+                    voiceStatusText = "Voice: idle"
+                    updateHud()
+                    if (active && hasAudioPermission()) {
+                        handler.postDelayed({ startVoiceCommandListening() }, 1500L)
+                    }
+                }
+
+                override fun onResults(results: Bundle?) {
+                    listeningForVoice = false
+                    voiceStatusText = "Voice: idle"
+                    val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+                    val spoken = matches.joinToString(" ").lowercase(Locale.getDefault())
+                    handleVoiceCommand(spoken)
+                    if (active && hasAudioPermission()) {
+                        handler.postDelayed({ startVoiceCommandListening() }, 1200L)
+                    }
+                }
+
+                override fun onPartialResults(partialResults: Bundle?) {}
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+            })
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startVoiceCommandListening() {
+        if (!active || listeningForVoice || !hasAudioPermission()) return
+        runOnUiThread {
+            try {
+                setupSpeechRecognizerIfNeeded()
+                val sr = speechRecognizer ?: return@runOnUiThread
+                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
+                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+                }
+                listeningForVoice = true
+                voiceStatusText = "Voice: starting..."
+                updateHud()
+                sr.startListening(intent)
+            } catch (e: Exception) {
+                listeningForVoice = false
+                voiceStatusText = "Voice err: ${e.message}"
+                updateHud()
+            }
+        }
+    }
+
+    private fun stopVoiceCommandListening() {
+        listeningForVoice = false
+        runOnUiThread {
+            try {
+                speechRecognizer?.stopListening()
+                speechRecognizer?.cancel()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun handleVoiceCommand(text: String) {
+        val clean = text.trim().lowercase(Locale.getDefault())
+        if (clean.isBlank()) return
+
+        when {
+            // Direct GPS / location check without permanently switching out of walk mode
+            "where am i" in clean || "my location" in clean || "gps" in clean || "coordinates" in clean -> {
+                announceLocationAndNearestSpot()
+            }
+            // Mode 1: Walk / Obstacle detection
+            "walk mode" in clean || "walk" in clean || "mode 1" in clean || "mode one" in clean -> {
+                applyButtonMode(1)
+            }
+            // Mode 2: Locate
+            "locate mode" in clean || "locate" in clean || "mode 2" in clean || "mode two" in clean -> {
+                applyButtonMode(2)
+            }
+            // Mode 3: Save spot
+            "save spot" in clean || "save location" in clean || "mark spot" in clean || "mode 3" in clean || "mode three" in clean -> {
+                applyButtonMode(3)
+            }
+            // Mode 4: Beeps only / quiet
+            "beeps only" in clean || "beep mode" in clean || "quiet mode" in clean || "mute" in clean || "mode 4" in clean || "mode four" in clean -> {
+                applyButtonMode(4)
+            }
+        }
     }
 
     private fun loadModelAndLabels() {
@@ -343,20 +474,20 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private fun saveCurrentSpot() {
         val loc = currentLocation
         if (loc == null) {
-            speakNow("No GPS fix yet to save spot")
+            speakNow("No GPS fix yet to save spot", force = true)
             return
         }
         val spotName = "Spot ${savedSpots.size + 1}"
         savedSpots.add(SavedSpot(spotName, loc.latitude, loc.longitude))
         persistSavedSpots()
         updateHud()
-        speakNow("Saved $spotName")
+        speakNow("Saved $spotName", force = true)
     }
 
     private fun announceLocationAndNearestSpot() {
         val loc = currentLocation
         if (loc == null) {
-            speakNow("GPS location not available yet")
+            speakNow("GPS location not available yet", force = true)
             return
         }
         val placePart = addressSummary ?: String.format(
@@ -378,7 +509,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         } else {
             ""
         }
-        speakNow("Location: $placePart$spotPart")
+        speakNow("Location: $placePart$spotPart", force = true)
     }
 
     private fun bearingToCardinal(bearingDeg: Float): String {
@@ -423,16 +554,23 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (hasLocationPermission()) {
             startLocationUpdates()
         }
+        if (active && hasAudioPermission()) {
+            startVoiceCommandListening()
+        }
     }
 
     override fun onPause() {
         super.onPause()
         stopLocationUpdates()
+        stopVoiceCommandListening()
     }
 
     override fun onDestroy() {
         active = false
         stopLocationUpdates()
+        stopVoiceCommandListening()
+        speechRecognizer?.destroy()
+        speechRecognizer = null
         stopScan()
         closeGatt()
         handler.removeCallbacksAndMessages(null)
@@ -447,6 +585,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun hasCameraPermission(): Boolean =
         ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+
+    private fun hasAudioPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
     private fun hasLocationPermission(): Boolean =
         ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
@@ -501,13 +642,14 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun checkAndStart() {
-        if (!hasCameraPermission() || !hasLocationPermission() || !hasBlePermissions()) {
-            connectionState = "Missing permissions.\nGrant Camera, Location & Bluetooth."
+        if (!hasCameraPermission() || !hasLocationPermission() || !hasBlePermissions() || !hasAudioPermission()) {
+            connectionState = "Missing permissions.\nGrant Camera, Mic, Location & BT."
             updateHud()
             return
         }
         startCamera()
         startLocationUpdates()
+        startVoiceCommandListening()
 
         val adapter = btAdapter
         if (adapter == null || !adapter.isEnabled) {
@@ -675,20 +817,29 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private fun evaluateWarningsAndBeeps(detections: List<Detection>) {
         val now = System.currentTimeMillis()
         val dist = distanceCm
+        val isVeryCloseSurface = dist != null && dist in 0f..WALL_DIST_CM
 
         val centerDet = detections.firstOrNull { it.zone == "center" }
         val confirmedClose = dist != null && dist < CLOSE_DIST_CM
         val centerValid = centerDet != null && (confirmedClose || centerDet.areaFrac >= CENTER_ALONE_MIN_AREA)
 
-        recentCenterHits.addLast(centerValid)
+        recentCenterHits.addLast(centerValid || isVeryCloseSurface)
         while (recentCenterHits.size > CONFIRM_WINDOW) {
             recentCenterHits.removeFirst()
         }
         val hits = recentCenterHits.count { it }
-        val activeDet = if (hits >= CONFIRM_HITS && centerDet != null) {
-            centerDet
-        } else {
-            detections.firstOrNull { it.zone != "center" }
+
+        val activeDet = when {
+            hits >= CONFIRM_HITS && centerDet != null -> centerDet
+            isVeryCloseSurface && centerDet == null -> Detection(
+                rectNorm = RectF(0.25f, 0.25f, 0.75f, 0.75f),
+                midX = 0.5f,
+                areaFrac = 0.25f,
+                zone = "center",
+                label = "wall",
+                conf = 1.0f
+            )
+            else -> detections.firstOrNull { it.zone != "center" }
         }
 
         // Spatial stereo pan (0.0 = full left, 0.5 = center, 1.0 = full right)
@@ -705,7 +856,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             }
         }
 
-        // Speak every 5 seconds in walking/detection mode
+        // Speak every 2 seconds in walking/detection mode
         if (currentMode == 1 && now - lastSpokenMs >= SPEAK_INTERVAL_MS) {
             val phrase = if (activeDet != null) {
                 val dirPhrase = when (activeDet.zone) {
@@ -726,7 +877,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         audioExecutor.execute {
             try {
                 val clampedPan = panNorm.coerceIn(0f, 1f)
-                // Smooth equal-power-style stereo gains for left (0.0) to right (1.0)
                 val leftGain = (1f - clampedPan * 0.85f).coerceIn(0.15f, 1.0f) * 0.25f
                 val rightGain = (0.15f + clampedPan * 0.85f).coerceIn(0.15f, 1.0f) * 0.25f
 
@@ -783,7 +933,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         updateHud()
 
         when (currentMode) {
-            1 -> speakNow("Walk mode")
+            1 -> speakNow("Walk mode", force = true)
             2 -> announceLocationAndNearestSpot()
             3 -> saveCurrentSpot()
             4 -> speakNow("Beeps only mode", force = true)
@@ -801,7 +951,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             val spotSummary = savedSpots.lastOrNull()?.let { " | Saved: ${it.name}" } ?: ""
             hudText.text = buildString {
                 append("BLE: $connectionState | Dist: $distanceText | $modeText$spotSummary")
-                append("\nYOLO (${inferMs.toInt()} ms): $detSummary")
+                append("\nYOLO (${inferMs.toInt()} ms): $detSummary | $voiceStatusText")
                 append("\n$gpsText")
                 if (addressSummary != null) {
                     append(" — $addressSummary")
