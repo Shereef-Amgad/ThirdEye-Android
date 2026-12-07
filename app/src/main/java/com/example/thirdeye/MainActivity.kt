@@ -210,16 +210,26 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
-            tts?.language = Locale.US
-            tts?.setSpeechRate(1.05f)
+            val engine = tts
+            val langResult = engine?.setLanguage(Locale.US)
+            if (langResult == TextToSpeech.LANG_MISSING_DATA || langResult == TextToSpeech.LANG_NOT_SUPPORTED) {
+                engine?.language = Locale.getDefault()
+            }
+            engine?.setSpeechRate(1.05f)
             ttsReady = true
             speakNow("Third eye ready")
+        } else {
+            runOnUiThread {
+                connectionState = "TTS err $status"
+                updateHud()
+            }
         }
     }
 
     private fun speakNow(text: String) {
+        val engine = tts ?: return
         if (!ttsReady) return
-        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "thirdeye_utt")
+        engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, "thirdeye_${System.currentTimeMillis()}")
     }
 
     private fun loadModelAndLabels() {
@@ -376,7 +386,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun decodeYolov8Output(out: Array<FloatArray>): List<Detection> {
-        // out shape: [84][3549], normalized 0..1 coordinates since we scale by 1/IMG_SIZE
+        // LiteRT YOLOv8 output [84][3549]: cx, cy, w, h are already normalized 0..1
         val candidates = ArrayList<Detection>()
         for (i in 0 until NUM_BOXES) {
             var bestScore = 0f
@@ -390,10 +400,10 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             }
             if (bestScore < CONF_THRESHOLD || bestClass < 0) continue
 
-            val cx = out[0][i] / IMG_SIZE
-            val cy = out[1][i] / IMG_SIZE
-            val w = out[2][i] / IMG_SIZE
-            val h = out[3][i] / IMG_SIZE
+            val cx = out[0][i]
+            val cy = out[1][i]
+            val w = out[2][i]
+            val h = out[3][i]
 
             val x1 = max(0f, cx - w / 2f)
             val y1 = max(0f, cy - h / 2f)
