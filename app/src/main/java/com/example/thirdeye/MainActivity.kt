@@ -22,6 +22,9 @@ import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RectF
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
@@ -82,7 +85,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         private const val NUM_CLASSES = 80
         private const val NUM_BOXES = 3549
 
-        // Mirrored from Python script settings
+        // Detection & warning settings
         private const val CONF_THRESHOLD = 0.40f
         private const val IOU_THRESHOLD = 0.45f
         private const val MIN_AREA_FRAC = 0.02f
@@ -92,10 +95,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         private const val CLOSE_DIST_CM = 150.0f
         private const val URGENT_CM = 80.0f
-        private const val URGENT_REPEAT_SEC = 1.5f
-        private const val MIN_SPEAK_GAP_SEC = 1.5f
-        private const val REPEAT_SEC = 4.0f
-        private const val ANNOUNCE_DELAY_SEC = 0.8f
+        private const val SPEAK_INTERVAL_MS = 5000L
         private const val CONFIRM_WINDOW = 4
         private const val CONFIRM_HITS = 3
 
@@ -125,6 +125,12 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var distanceText = "-- cm"
     private var modeText = "Mode 1"
 
+    // GPS state
+    private var locationManager: LocationManager? = null
+    private var gpsTracking = false
+    private var currentLocation: Location? = null
+    private var gpsText = "GPS: waiting..."
+
     // YOLO / TFLite state
     private var interpreter: Interpreter? = null
     private var labels: List<String> = emptyList()
@@ -134,25 +140,51 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var latestDetections: List<Detection> = emptyList()
     private var inferMs: Float = 0f
 
-    // TTS & Warning state
+    // TTS & Warning state (speaks every 5 seconds)
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private val recentCenterHits = ArrayDeque<Boolean>()
-    private var pendingPhrase: String? = null
-    private var pendingSinceMs: Long = 0L
-    private var lastSpokenPhrase: String? = null
     private var lastSpokenMs: Long = 0L
-    private var wasWarningActive = false
     private var lastBeepMs: Long = 0L
+
+    private val locationListener = object : LocationListener {
+        override fun onLocationChanged(location: Location) {
+            currentLocation = location
+            gpsText = String.format(
+                Locale.US,
+                "GPS: %.5f, %.5f (±%.0fm)",
+                location.latitude,
+                location.longitude,
+                location.accuracy
+            )
+            updateHud()
+        }
+
+        @Deprecated("Deprecated in Android")
+        override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {
+        }
+
+        override fun onProviderEnabled(provider: String) {
+        }
+
+        override fun onProviderDisabled(provider: String) {
+            if (currentLocation == null) {
+                gpsText = "GPS: disabled"
+                updateHud()
+            }
+        }
+    }
 
     private val neededPermissions: Array<String>
         get() {
-            val list = mutableListOf(Manifest.permission.CAMERA)
+            val list = mutableListOf(
+                Manifest.permission.CAMERA,
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION
+            )
             if (Build.VERSION.SDK_INT >= 31) {
                 list += Manifest.permission.BLUETOOTH_SCAN
                 list += Manifest.permission.BLUETOOTH_CONNECT
-            } else {
-                list += Manifest.permission.ACCESS_FINE_LOCATION
             }
             if (Build.VERSION.SDK_INT >= 33) {
                 list += Manifest.permission.POST_NOTIFICATIONS
@@ -183,9 +215,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             )
         }
         hudText = TextView(this).apply {
-            textSize = 15f
+            textSize = 14f
             setTextColor(Color.WHITE)
-            setBackgroundColor(0xAA111111.toInt())
+            setBackgroundColor(0xBB111111.toInt())
             setPadding(24, 18, 24, 18)
             gravity = Gravity.START
             layoutParams = FrameLayout.LayoutParams(
@@ -201,6 +233,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         setContentView(root)
 
         tts = TextToSpeech(this, this)
+        locationManager = getSystemService(LOCATION_SERVICE) as LocationManager
         loadModelAndLabels()
 
         val manager = getSystemService(BLUETOOTH_SERVICE) as BluetoothManager
@@ -217,6 +250,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             }
             engine?.setSpeechRate(1.05f)
             ttsReady = true
+            lastSpokenMs = System.currentTimeMillis()
             speakNow("Third eye ready")
         } else {
             runOnUiThread {
@@ -253,13 +287,22 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     override fun onResume() {
         super.onResume()
         checkAndStart()
-        if (hasPermissions() && ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+        if (hasCameraPermission()) {
             startCamera()
         }
+        if (hasLocationPermission()) {
+            startLocationUpdates()
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        stopLocationUpdates()
     }
 
     override fun onDestroy() {
         active = false
+        stopLocationUpdates()
         stopScan()
         closeGatt()
         handler.removeCallbacksAndMessages(null)
@@ -271,19 +314,70 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         super.onDestroy()
     }
 
-    private fun hasPermissions(): Boolean = neededPermissions.all {
-        ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
+    private fun hasCameraPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+
+    private fun hasLocationPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+
+    private fun hasBlePermissions(): Boolean {
+        val list = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= 31) {
+            list += Manifest.permission.BLUETOOTH_SCAN
+            list += Manifest.permission.BLUETOOTH_CONNECT
+        } else {
+            list += Manifest.permission.ACCESS_FINE_LOCATION
+        }
+        return list.all { ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startLocationUpdates() {
+        if (gpsTracking || !hasLocationPermission()) return
+        val lm = locationManager ?: return
+        try {
+            gpsTracking = true
+            val providers = lm.getProviders(true)
+            var lastKnown: Location? = null
+            for (provider in providers) {
+                val loc = lm.getLastKnownLocation(provider)
+                if (loc != null && (lastKnown == null || loc.time > lastKnown.time)) {
+                    lastKnown = loc
+                }
+                lm.requestLocationUpdates(provider, 2000L, 1f, locationListener)
+            }
+            if (lastKnown != null) {
+                locationListener.onLocationChanged(lastKnown)
+            } else {
+                gpsText = "GPS: searching..."
+                updateHud()
+            }
+        } catch (e: Exception) {
+            gpsTracking = false
+            gpsText = "GPS err: ${e.message}"
+            updateHud()
+        }
+    }
+
+    private fun stopLocationUpdates() {
+        if (!gpsTracking) return
+        gpsTracking = false
+        try {
+            locationManager?.removeUpdates(locationListener)
+        } catch (_: Exception) {
+        }
     }
 
     private fun checkAndStart() {
-        if (!hasPermissions()) {
-            connectionState = "Missing permissions.\nGrant them in Settings -> Apps -> ThirdEye."
+        if (!hasCameraPermission() || !hasLocationPermission() || !hasBlePermissions()) {
+            connectionState = "Missing permissions.\nGrant Camera, Location & Bluetooth."
             updateHud()
             return
         }
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-            startCamera()
-        }
+        startCamera()
+        startLocationUpdates()
+
         val adapter = btAdapter
         if (adapter == null || !adapter.isEnabled) {
             connectionState = "Bluetooth is OFF.\nTurn it on to connect."
@@ -477,41 +571,20 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             detections.firstOrNull { it.zone != "center" }
         }
 
-        if (activeDet != null) {
-            wasWarningActive = true
-            val dirPhrase = when (activeDet.zone) {
-                "left" -> "${activeDet.label} on the left"
-                "right" -> "${activeDet.label} on the right"
-                else -> "${activeDet.label} ahead"
+        // Speak every 5 seconds
+        if (now - lastSpokenMs >= SPEAK_INTERVAL_MS) {
+            val phrase = if (activeDet != null) {
+                val dirPhrase = when (activeDet.zone) {
+                    "left" -> "${activeDet.label} on the left"
+                    "right" -> "${activeDet.label} on the right"
+                    else -> "${activeDet.label} ahead"
+                }
+                if (dist != null && dist < URGENT_CM) "$dirPhrase, close" else dirPhrase
+            } else {
+                "Path clear"
             }
-            val urgent = dist != null && dist < URGENT_CM
-            val phrase = if (urgent) "$dirPhrase, close" else dirPhrase
-
-            if (phrase != pendingPhrase) {
-                pendingPhrase = phrase
-                pendingSinceMs = now
-            }
-
-            val heldLongEnough = (now - pendingSinceMs) >= (ANNOUNCE_DELAY_SEC * 1000L).toLong()
-            val sinceLast = (now - lastSpokenMs) / 1000f
-            val repeatGap = if (urgent) URGENT_REPEAT_SEC else REPEAT_SEC
-            val canSpeak = sinceLast >= MIN_SPEAK_GAP_SEC &&
-                (phrase != lastSpokenPhrase || sinceLast >= repeatGap)
-
-            if (heldLongEnough && canSpeak) {
-                lastSpokenPhrase = phrase
-                lastSpokenMs = now
-                speakNow(phrase)
-            }
-        } else {
-            pendingPhrase = null
-            val sinceLast = (now - lastSpokenMs) / 1000f
-            if (wasWarningActive && sinceLast >= MIN_SPEAK_GAP_SEC) {
-                wasWarningActive = false
-                lastSpokenPhrase = "Path clear"
-                lastSpokenMs = now
-                speakNow("Path clear")
-            }
+            lastSpokenMs = now
+            speakNow(phrase)
         }
     }
 
@@ -564,6 +637,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             hudText.text = buildString {
                 append("BLE: $connectionState | Dist: $distanceText | $modeText")
                 append("\nYOLO (${inferMs.toInt()} ms): $detSummary")
+                append("\n$gpsText")
             }
         }
     }
