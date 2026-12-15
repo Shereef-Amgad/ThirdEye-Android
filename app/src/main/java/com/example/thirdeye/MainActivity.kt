@@ -30,6 +30,7 @@ import android.location.LocationManager
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -44,7 +45,10 @@ import android.util.Size
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
+import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -86,6 +90,28 @@ data class SavedSpot(
     val lon: Double
 )
 
+/**
+ * Makes Arabic and English voice text comparable: removes diacritics, unifies letter
+ * variants (alef, ya, ta marbuta), converts Arabic digits to 0-9, lowercases.
+ */
+private fun norm(s: String): String {
+    val sb = StringBuilder()
+    for (ch in s.lowercase(Locale.ROOT)) {
+        when (ch) {
+            in '\u064B'..'\u065F', '\u0670', '\u0640' -> {}
+            '\u0623', '\u0625', '\u0622', '\u0671' -> sb.append('\u0627')
+            '\u0649' -> sb.append('\u064A')
+            '\u0629' -> sb.append('\u0647')
+            '\u0624' -> sb.append('\u0648')
+            '\u0626' -> sb.append('\u064A')
+            in '\u0660'..'\u0669' -> sb.append(('0'.code + (ch.code - 0x0660)).toChar())
+            in '\u06F0'..'\u06F9' -> sb.append(('0'.code + (ch.code - 0x06F0)).toChar())
+            else -> sb.append(ch)
+        }
+    }
+    return sb.toString().replace(Regex("\\s+"), " ").trim()
+}
+
 class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     companion object {
@@ -94,8 +120,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         val BUTTON_UUID: UUID  = UUID.fromString("6e400003-b5a3-f393-e0a9-e50e24dcca9e")
         val CCCD_UUID: UUID    = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
-        // Switch between "yolov8s.tflite" and "yolov8n.tflite" in assets/
-        private const val MODEL_FILE = "yolov8s.tflite"
+        // The first model found in assets/ is used. yolov8n is much faster than yolov8s.
+        private val MODEL_CANDIDATES = listOf("yolov8n.tflite", "yolov8s.tflite")
         private const val LABELS_FILE = "labels.txt"
         private const val IMG_SIZE = 416
         private const val NUM_CLASSES = 80
@@ -103,6 +129,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         private const val PREFS_NAME = "thirdeye_prefs"
         private const val KEY_SPOTS = "saved_spots_json"
+        private const val KEY_LANG = "speech_lang"
 
         // Detection & warning settings
         private const val CONF_THRESHOLD = 0.40f
@@ -115,7 +142,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         private const val WALL_DIST_CM = 45.0f
         private const val CLOSE_DIST_CM = 150.0f
         private const val URGENT_CM = 80.0f
-        private const val SPEAK_INTERVAL_MS = 2000L
+        private const val SPEAK_INTERVAL_MS = 5000L     // repeat the current state every 5 s
+        private const val CHANGE_MIN_GAP_MS = 1500L     // a CHANGED state is spoken sooner
+        private const val RETURN_TO_BASE_MS = 6000L     // M2/M3 return to M1/M4 after this
         private const val CONFIRM_WINDOW = 4
         private const val CONFIRM_HITS = 3
 
@@ -123,11 +152,16 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         private const val BEEP_MIN_CM = 30.0f
         private const val BEEP_SLOW_MS = 700L
         private const val BEEP_FAST_MS = 160L
+
+        // Voice commands are listened for in these languages, one after the other.
+        private val VOICE_LOCALES = listOf("en-US", "ar-EG")
     }
 
     private lateinit var previewView: PreviewView
     private lateinit var overlayView: DetectionOverlayView
     private lateinit var hudText: TextView
+    private lateinit var langButton: Button
+    private val modeButtons = mutableListOf<Button>()
 
     private val handler = Handler(Looper.getMainLooper())
     private val analysisExecutor = Executors.newSingleThreadExecutor()
@@ -138,14 +172,18 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var btAdapter: BluetoothAdapter? = null
     private var gatt: BluetoothGatt? = null
     private var scanning = false
-    private var connected = false
+    @Volatile private var connected = false
     private var active = false
 
     private var connectionState = "Waiting for permissions..."
-    private var distanceCm: Float? = null
+    @Volatile private var distanceCm: Float? = null
     private var distanceText = "-- cm"
-    private var currentMode = 1
+    @Volatile private var currentMode = 1
+    private var baseMode = 1                 // the mode M2/M3 return to (1 or 4)
     private var modeText = "M1:Walk"
+
+    // Language of the spoken output: "en" or "ar"
+    @Volatile private var speechLang = "en"
 
     // GPS & Saved Spots state
     private var locationManager: LocationManager? = null
@@ -157,6 +195,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     // YOLO / TFLite state
     private var interpreter: Interpreter? = null
+    private var modelName = "none"
     private var labels: List<String> = emptyList()
     private val inputBuffer: ByteBuffer =
         ByteBuffer.allocateDirect(4 * 3 * IMG_SIZE * IMG_SIZE).order(ByteOrder.nativeOrder())
@@ -169,13 +208,68 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var ttsReady = false
     private var speechRecognizer: SpeechRecognizer? = null
     private var listeningForVoice = false
+    private var voiceLocaleIdx = 0
     private var voiceStatusText = "Voice: idle"
     private val recentCenterHits = ArrayDeque<Boolean>()
     private var lastSpokenMs: Long = 0L
+    private var lastPhrase: String = ""
     private var lastBeepMs: Long = 0L
+
+    // ---------- Voice command keywords (English + Arabic, normalized) ----------
+    private val kwLangArabic = listOf("arabic", "عربي", "العربية", "تكلم عربي").map { norm(it) }
+    private val kwLangEnglish = listOf("english", "انجليزي", "الانجليزية", "اتكلم انجليزي").map { norm(it) }
+    private val kwWalk = listOf(
+        "walk mode", "walk", "mode 1", "mode one",
+        "وضع المشي", "المشي", "مشي", "وضع 1", "وضع واحد", "الوضع الاول", "الوضع 1"
+    ).map { norm(it) }
+    private val kwLocate = listOf(
+        "locate mode", "locate", "mode 2", "mode two", "mode to", "mode too",
+        "وضع 2", "وضع اتنين", "وضع اثنين", "الوضع الثاني", "الوضع التاني", "تحديد الموقع", "حدد الموقع"
+    ).map { norm(it) }
+    private val kwSave = listOf(
+        "save spot", "save location", "mark spot", "mode 3", "mode three",
+        "احفظ المكان", "احفظ الموقع", "احفظ مكاني", "حفظ المكان", "سجل المكان", "علم المكان",
+        "وضع 3", "وضع ثلاثة", "وضع تلاتة", "الوضع الثالث"
+    ).map { norm(it) }
+    private val kwBeeps = listOf(
+        "beeps only", "beep mode", "quiet mode", "mute", "mode 4", "mode four", "mode for",
+        "صافرات", "صفارات", "تنبيهات فقط", "الوضع الصامت", "كتم", "اكتم",
+        "وضع 4", "وضع اربعة", "وضع اربع", "الوضع الرابع"
+    ).map { norm(it) }
+    private val kwWhere = listOf(
+        "where am i", "my location", "gps", "coordinates",
+        "انا فين", "فين انا", "انا وين", "وين انا", "موقعي", "مكاني", "احداثيات", "جي بي اس"
+    ).map { norm(it) }
+    private val kwLastSpot = listOf(
+        "last spot", "saved spot", "my spot",
+        "اخر مكان", "المكان المحفوظ", "المكان الاخير", "اخر موقع"
+    ).map { norm(it) }
+    private val navPrefixes = listOf(
+        "navigate to", "take me to", "directions to", "route to", "go to",
+        "وديني الى", "وديني", "خدني الى", "خدني", "وصلني الى", "وصلني",
+        "اذهب الى", "اتجه الى", "روح الى", "روح", "ملاحة الى"
+    ).map { norm(it) + " " }.sortedByDescending { it.length }
+
+    private val reconnectRunnable = Runnable { startScan() }
+
+    private val returnToBaseRunnable = Runnable {
+        if (currentMode == 2 || currentMode == 3) {
+            currentMode = baseMode
+            modeText = modeLabel(currentMode)
+            lastPhrase = ""
+            refreshControls()
+            updateHud()
+        }
+    }
 
     private val locationListener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
+            // Ignore the coarse network position when a recent GPS position exists.
+            val prev = currentLocation
+            if (location.provider == LocationManager.NETWORK_PROVIDER && prev != null &&
+                prev.provider == LocationManager.GPS_PROVIDER && location.time - prev.time < 15000L
+            ) return
+
             currentLocation = location
             gpsText = String.format(
                 Locale.US,
@@ -226,9 +320,87 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             checkAndStart()
         }
 
+    // ================= UI =================
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun t(en: String, ar: String): String = if (speechLang == "ar") ar else en
+
+    private fun modeLabel(mode: Int): String = when (mode) {
+        1 -> "M1:Walk"
+        2 -> "M2:Locate"
+        3 -> "M3:SaveSpot"
+        else -> "M4:BeepsOnly"
+    }
+
+    private fun buildControls(): LinearLayout {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(0xDD111111.toInt())
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM
+            )
+        }
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val defs = listOf(
+            Triple(1, "M1\nWalk\nمشي", "Mode 1, walk"),
+            Triple(2, "M2\nLocate\nموقعي", "Mode 2, locate"),
+            Triple(3, "M3\nSave\nحفظ", "Mode 3, save spot"),
+            Triple(4, "M4\nBeeps\nتنبيه", "Mode 4, beeps only")
+        )
+        for ((mode, label, desc) in defs) {
+            val b = Button(this).apply {
+                text = label
+                isAllCaps = false
+                textSize = 14f
+                setTextColor(Color.WHITE)
+                contentDescription = desc
+                layoutParams = LinearLayout.LayoutParams(0, dp(84), 1f).apply {
+                    setMargins(dp(3), dp(3), dp(3), dp(3))
+                }
+                setOnClickListener { applyButtonMode(mode) }
+            }
+            modeButtons.add(b)
+            row.addView(b)
+        }
+        langButton = Button(this).apply {
+            isAllCaps = false
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(0xFF1565C0.toInt())
+            contentDescription = "Change voice language"
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(52)
+            ).apply { setMargins(dp(3), dp(3), dp(3), dp(3)) }
+            setOnClickListener { setSpeechLanguage(if (speechLang == "ar") "en" else "ar") }
+        }
+        bar.addView(row)
+        bar.addView(langButton)
+        return bar
+    }
+
+    private fun refreshControls() {
+        runOnUiThread {
+            modeButtons.forEachIndexed { i, b ->
+                b.setBackgroundColor(if (currentMode == i + 1) 0xFF2E7D32.toInt() else 0xFF424242.toInt())
+            }
+            if (::langButton.isInitialized) {
+                langButton.text = if (speechLang == "ar") {
+                    "اللغة: العربية  |  tap for English"
+                } else {
+                    "Language: English  |  اضغط للعربية"
+                }
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
+        speechLang = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString(KEY_LANG, "en") ?: "en"
         loadSavedSpots()
 
         val root = FrameLayout(this)
@@ -261,7 +433,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         root.addView(previewView)
         root.addView(overlayView)
         root.addView(hudText)
+        root.addView(buildControls())
         setContentView(root)
+        refreshControls()
 
         tts = TextToSpeech(this, this)
         locationManager = getSystemService(LOCATION_SERVICE) as LocationManager
@@ -272,12 +446,20 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         permissionLauncher.launch(neededPermissions)
     }
 
+    // ================= TTS =================
+    private fun applyTtsLanguage(): Boolean {
+        val engine = tts ?: return false
+        val locale = if (speechLang == "ar") Locale.forLanguageTag("ar") else Locale.US
+        val r = engine.setLanguage(locale)
+        return r != TextToSpeech.LANG_MISSING_DATA && r != TextToSpeech.LANG_NOT_SUPPORTED
+    }
+
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
             val engine = tts
-            val langResult = engine?.setLanguage(Locale.US)
-            if (langResult == TextToSpeech.LANG_MISSING_DATA || langResult == TextToSpeech.LANG_NOT_SUPPORTED) {
-                engine?.language = Locale.getDefault()
+            if (!applyTtsLanguage()) {
+                speechLang = "en"
+                applyTtsLanguage()
             }
             engine?.setSpeechRate(1.1f)
             engine?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
@@ -295,13 +477,38 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             })
             ttsReady = true
             lastSpokenMs = System.currentTimeMillis()
-            speakNow("Third eye ready", force = true)
+            refreshControls()
+            speakNow(t("Third eye ready", "العين الثالثة جاهزة"), force = true)
         } else {
             runOnUiThread {
                 connectionState = "TTS err $status"
                 updateHud()
             }
         }
+    }
+
+    private fun setSpeechLanguage(lang: String) {
+        val previous = speechLang
+        speechLang = lang
+        if (!applyTtsLanguage()) {
+            speechLang = previous
+            applyTtsLanguage()
+            refreshControls()
+            speakNow(
+                t(
+                    "That voice language is not installed on this phone. Install it in the text to speech settings.",
+                    "لغة الصوت هذه غير مثبتة على الهاتف. ثبتها من إعدادات تحويل النص إلى كلام."
+                ),
+                force = true
+            )
+            return
+        }
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putString(KEY_LANG, speechLang).apply()
+        lastPhrase = ""
+        refreshControls()
+        speakNow(t("Switched to English", "تم التحويل إلى العربية"), force = true)
+        addressSummary = null
+        currentLocation?.let { reverseGeocodeAsync(it) }
     }
 
     private fun speakNow(text: String, force: Boolean = false) {
@@ -312,13 +519,24 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, "thirdeye_${System.currentTimeMillis()}")
     }
 
-    // ================= SPEECH-TO-TEXT MODE & GPS COMMANDS =================
+    // ================= SPEECH-TO-TEXT (English + Arabic) =================
+    private fun voiceTag(): String = VOICE_LOCALES[voiceLocaleIdx].substringBefore('-').uppercase(Locale.ROOT)
+
+    private fun flipVoiceLocale() {
+        voiceLocaleIdx = (voiceLocaleIdx + 1) % VOICE_LOCALES.size
+    }
+
     private fun setupSpeechRecognizerIfNeeded() {
-        if (speechRecognizer != null || !SpeechRecognizer.isRecognitionAvailable(this)) return
+        if (speechRecognizer != null) return
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            voiceStatusText = "Voice: not available"
+            updateHud()
+            return
+        }
         speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
             setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {
-                    voiceStatusText = "Voice: listening"
+                    voiceStatusText = "Voice: listening (${voiceTag()})"
                     updateHud()
                 }
 
@@ -332,6 +550,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 override fun onError(error: Int) {
                     listeningForVoice = false
                     voiceStatusText = "Voice: idle"
+                    flipVoiceLocale()   // nothing heard: try the other language next
                     updateHud()
                     if (active && hasAudioPermission()) {
                         handler.postDelayed({ startVoiceCommandListening() }, 1500L)
@@ -342,8 +561,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     listeningForVoice = false
                     voiceStatusText = "Voice: idle"
                     val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
-                    val spoken = matches.joinToString(" ").lowercase(Locale.getDefault())
-                    handleVoiceCommand(spoken)
+                    val matched = handleVoiceCommand(matches)
+                    if (!matched) flipVoiceLocale()  // stay in this language after a good command
                     if (active && hasAudioPermission()) {
                         handler.postDelayed({ startVoiceCommandListening() }, 1200L)
                     }
@@ -364,12 +583,12 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 val sr = speechRecognizer ?: return@runOnUiThread
                 val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, VOICE_LOCALES[voiceLocaleIdx])
                     putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
                     putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
                 }
                 listeningForVoice = true
-                voiceStatusText = "Voice: starting..."
+                voiceStatusText = "Voice: starting (${voiceTag()})..."
                 updateHud()
                 sr.startListening(intent)
             } catch (e: Exception) {
@@ -391,50 +610,102 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun handleVoiceCommand(text: String) {
-        val clean = text.trim().lowercase(Locale.getDefault())
-        if (clean.isBlank()) return
+    private fun hit(text: String, keywords: List<String>): Boolean = keywords.any { it in text }
 
-        when {
-            // Direct GPS / location check without permanently switching out of walk mode
-            "where am i" in clean || "my location" in clean || "gps" in clean || "coordinates" in clean -> {
-                announceLocationAndNearestSpot()
+    /** Returns the destination if the sentence starts with a navigation phrase (English or Arabic). */
+    private fun destinationFrom(raw: String): String? {
+        val clean = norm(raw)
+        for (p in navPrefixes) {
+            if (clean.startsWith(p)) {
+                val prefixWords = p.trim().split(" ").size
+                val words = raw.trim().split(Regex("\\s+"))
+                val dest = words.drop(prefixWords).joinToString(" ").trim()
+                return dest.ifBlank { null }
             }
-            // Mode 1: Walk / Obstacle detection
-            "walk mode" in clean || "walk" in clean || "mode 1" in clean || "mode one" in clean -> {
-                applyButtonMode(1)
+        }
+        return null
+    }
+
+    /** Returns true if a command was recognized. */
+    private fun handleVoiceCommand(matches: List<String>): Boolean {
+        if (matches.isEmpty()) return false
+
+        // Navigation first: "navigate to ...", "خدني الى ..."
+        for (m in matches) {
+            val dest = destinationFrom(m)
+            if (dest != null) {
+                startNavigation(dest)
+                return true
             }
-            // Mode 2: Locate
-            "locate mode" in clean || "locate" in clean || "mode 2" in clean || "mode two" in clean -> {
-                applyButtonMode(2)
-            }
-            // Mode 3: Save spot
-            "save spot" in clean || "save location" in clean || "mark spot" in clean || "mode 3" in clean || "mode three" in clean -> {
-                applyButtonMode(3)
-            }
-            // Mode 4: Beeps only / quiet
-            "beeps only" in clean || "beep mode" in clean || "quiet mode" in clean || "mute" in clean || "mode 4" in clean || "mode four" in clean -> {
-                applyButtonMode(4)
-            }
+        }
+
+        val all = norm(matches.joinToString(" "))
+        if (all.isBlank()) return false
+
+        return when {
+            hit(all, kwLangArabic) -> { setSpeechLanguage("ar"); true }
+            hit(all, kwLangEnglish) -> { setSpeechLanguage("en"); true }
+            hit(all, kwSave) -> { applyButtonMode(3); true }
+            hit(all, kwBeeps) -> { applyButtonMode(4); true }
+            hit(all, kwWhere) -> { announceLocationAndNearestSpot(); true }
+            hit(all, kwLocate) -> { applyButtonMode(2); true }
+            hit(all, kwWalk) -> { applyButtonMode(1); true }
+            else -> false
         }
     }
 
+    // ================= NAVIGATION (hands off to Google Maps) =================
+    private fun findSpot(dest: String): SavedSpot? {
+        val d = norm(dest)
+        if (kwLastSpot.any { it in d }) return savedSpots.lastOrNull()
+        val m = Regex("(?:spot|مكان)\\s*(\\d+)").find(d) ?: return null
+        val n = m.groupValues[1].toIntOrNull() ?: return null
+        return savedSpots.getOrNull(n - 1)
+    }
+
+    private fun startNavigation(destination: String) {
+        val spot = findSpot(destination)
+        val target = if (spot != null) {
+            String.format(Locale.US, "%.6f,%.6f", spot.lat, spot.lon)
+        } else {
+            Uri.encode(destination)
+        }
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse("google.navigation:q=$target&mode=w"))
+            .setPackage("com.google.android.apps.maps")
+        speakNow(t("Starting walking directions", "جاري بدء الاتجاهات للمشي"), force = true)
+        handler.postDelayed({
+            try {
+                startActivity(intent)
+            } catch (_: Exception) {
+                speakNow(t("Google Maps is not available", "خرائط جوجل غير متاحة"), force = true)
+            }
+        }, 1800L)
+    }
+
+    // ================= MODEL =================
     private fun loadModelAndLabels() {
         try {
             labels = assets.open(LABELS_FILE).bufferedReader().readLines().map { it.trim() }.filter { it.isNotEmpty() }
-            val afd = assets.openFd(MODEL_FILE)
-            FileInputStream(afd.fileDescriptor).use { fis ->
-                val channel = fis.channel
-                val mapped = channel.map(FileChannel.MapMode.READ_ONLY, afd.startOffset, afd.declaredLength)
-                val opts = Interpreter.Options().apply {
-                    numThreads = 4
-                }
-                interpreter = Interpreter(mapped, opts)
-            }
-        } catch (e: Exception) {
-            connectionState = "Model load error: ${e.message}"
-            updateHud()
+        } catch (_: Exception) {
+            labels = emptyList()
         }
+        for (name in MODEL_CANDIDATES) {
+            try {
+                val afd = assets.openFd(name)
+                FileInputStream(afd.fileDescriptor).use { fis ->
+                    val channel = fis.channel
+                    val mapped = channel.map(FileChannel.MapMode.READ_ONLY, afd.startOffset, afd.declaredLength)
+                    val opts = Interpreter.Options().apply { numThreads = 4 }
+                    interpreter = Interpreter(mapped, opts)
+                }
+                modelName = name
+                return
+            } catch (_: Exception) {
+                // try the next candidate
+            }
+        }
+        connectionState = "Model load error: no model in assets"
+        updateHud()
     }
 
     // ================= SAVED SPOTS & GEOCODING =================
@@ -474,28 +745,27 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private fun saveCurrentSpot() {
         val loc = currentLocation
         if (loc == null) {
-            speakNow("No GPS fix yet to save spot", force = true)
+            speakNow(t("No GPS fix yet to save spot", "لا توجد إشارة جي بي اس لحفظ المكان"), force = true)
             return
         }
-        val spotName = "Spot ${savedSpots.size + 1}"
-        savedSpots.add(SavedSpot(spotName, loc.latitude, loc.longitude))
+        val n = savedSpots.size + 1
+        savedSpots.add(SavedSpot("Spot $n", loc.latitude, loc.longitude))
         persistSavedSpots()
         updateHud()
-        speakNow("Saved $spotName", force = true)
+        speakNow(t("Saved Spot $n", "تم حفظ المكان رقم $n"), force = true)
     }
 
     private fun announceLocationAndNearestSpot() {
         val loc = currentLocation
         if (loc == null) {
-            speakNow("GPS location not available yet", force = true)
+            speakNow(t("GPS location not available yet", "الموقع غير متاح بعد"), force = true)
             return
         }
-        val placePart = addressSummary ?: String.format(
-            Locale.US,
-            "latitude %.4f, longitude %.4f",
-            loc.latitude,
-            loc.longitude
-        )
+        val placePart = addressSummary ?: if (speechLang == "ar") {
+            String.format(Locale.US, "خط العرض %.4f، خط الطول %.4f", loc.latitude, loc.longitude)
+        } else {
+            String.format(Locale.US, "latitude %.4f, longitude %.4f", loc.latitude, loc.longitude)
+        }
         val spot = savedSpots.lastOrNull()
         val spotPart = if (spot != null) {
             val spotLoc = Location("spot").apply {
@@ -503,26 +773,27 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 longitude = spot.lon
             }
             val meters = loc.distanceTo(spotLoc).toInt()
-            val bearing = loc.bearingTo(spotLoc)
-            val dir = bearingToCardinal(bearing)
-            ". ${spot.name} is $meters meters $dir"
+            val dir = bearingToCardinal(loc.bearingTo(spotLoc))
+            val num = savedSpots.indexOf(spot) + 1
+            if (speechLang == "ar") ". المكان رقم $num على بعد $meters متر باتجاه $dir"
+            else ". ${spot.name} is $meters meters $dir"
         } else {
             ""
         }
-        speakNow("Location: $placePart$spotPart", force = true)
+        speakNow(t("Location: $placePart$spotPart", "موقعك: $placePart$spotPart"), force = true)
     }
 
     private fun bearingToCardinal(bearingDeg: Float): String {
         val norm = ((bearingDeg % 360f) + 360f) % 360f
         return when {
-            norm < 22.5f || norm >= 337.5f -> "north"
-            norm < 67.5f -> "northeast"
-            norm < 112.5f -> "east"
-            norm < 157.5f -> "southeast"
-            norm < 202.5f -> "south"
-            norm < 247.5f -> "southwest"
-            norm < 292.5f -> "west"
-            else -> "northwest"
+            norm < 22.5f || norm >= 337.5f -> t("north", "شمال")
+            norm < 67.5f -> t("northeast", "شمال شرق")
+            norm < 112.5f -> t("east", "شرق")
+            norm < 157.5f -> t("southeast", "جنوب شرق")
+            norm < 202.5f -> t("south", "جنوب")
+            norm < 247.5f -> t("southwest", "جنوب غرب")
+            norm < 292.5f -> t("west", "غرب")
+            else -> t("northwest", "شمال غرب")
         }
     }
 
@@ -530,7 +801,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (!Geocoder.isPresent()) return
         geoExecutor.execute {
             try {
-                val geocoder = Geocoder(this, Locale.getDefault())
+                val loc = if (speechLang == "ar") Locale.forLanguageTag("ar") else Locale.getDefault()
+                val geocoder = Geocoder(this, loc)
                 @Suppress("DEPRECATION")
                 val list = geocoder.getFromLocation(location.latitude, location.longitude, 1)
                 val addr = list?.firstOrNull()
@@ -545,6 +817,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
     }
 
+    // ================= LIFECYCLE =================
     override fun onResume() {
         super.onResume()
         checkAndStart()
@@ -663,6 +936,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
     }
 
+    // ================= CAMERA + YOLO =================
     private fun startCamera() {
         val providerFuture = ProcessCameraProvider.getInstance(this)
         providerFuture.addListener({
@@ -814,6 +1088,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         return inter / (areaA + areaB - inter + 1e-6f)
     }
 
+    // ================= WARNINGS & BEEPS =================
     private fun evaluateWarningsAndBeeps(detections: List<Detection>) {
         val now = System.currentTimeMillis()
         val dist = distanceCm
@@ -847,8 +1122,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         // Proximity beep schedule with headphone stereo panning
         if (dist != null && dist in 0f..BEEP_MAX_CM) {
-            val t = ((dist - BEEP_MIN_CM) / (BEEP_MAX_CM - BEEP_MIN_CM)).coerceIn(0f, 1f)
-            val interval = BEEP_FAST_MS + (t * (BEEP_SLOW_MS - BEEP_FAST_MS)).toLong()
+            val tt = ((dist - BEEP_MIN_CM) / (BEEP_MAX_CM - BEEP_MIN_CM)).coerceIn(0f, 1f)
+            val interval = BEEP_FAST_MS + (tt * (BEEP_SLOW_MS - BEEP_FAST_MS)).toLong()
             if (now - lastBeepMs >= interval) {
                 lastBeepMs = now
                 val freq = if (dist < URGENT_CM) 1320 else 880
@@ -856,20 +1131,32 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             }
         }
 
-        // Speak every 2 seconds in walking/detection mode
-        if (currentMode == 1 && now - lastSpokenMs >= SPEAK_INTERVAL_MS) {
-            val phrase = if (activeDet != null) {
-                val dirPhrase = when (activeDet.zone) {
-                    "left" -> "${activeDet.label} on the left"
-                    "right" -> "${activeDet.label} on the right"
-                    else -> "${activeDet.label} ahead"
+        // Spoken state: generic obstacle wording (no object names), repeated every 5 s,
+        // and spoken sooner when the situation changes.
+        if (currentMode == 1) {
+            // A possible obstacle is still being confirmed: stay quiet instead of saying "clear".
+            val uncertain = activeDet == null && hits > 0
+            if (!uncertain) {
+                val phrase = when {
+                    activeDet != null -> {
+                        val base = when (activeDet.zone) {
+                            "left" -> t("Obstacle on the left", "عائق على يسارك")
+                            "right" -> t("Obstacle on the right", "عائق على يمينك")
+                            else -> t("Obstacle ahead", "عائق أمامك")
+                        }
+                        if (dist != null && dist < URGENT_CM) base + t(", close", "، قريب جدا") else base
+                    }
+                    !connected -> t("Distance sensor not connected", "حساس المسافة غير متصل")
+                    else -> t("Path clear", "الطريق خالي")
                 }
-                if (dist != null && dist < URGENT_CM) "$dirPhrase, close" else dirPhrase
-            } else {
-                "Path clear"
+                val sinceMs = now - lastSpokenMs
+                val changed = phrase != lastPhrase
+                if ((changed && sinceMs >= CHANGE_MIN_GAP_MS) || sinceMs >= SPEAK_INTERVAL_MS) {
+                    lastSpokenMs = now
+                    lastPhrase = phrase
+                    speakNow(phrase)
+                }
             }
-            lastSpokenMs = now
-            speakNow(phrase)
         }
     }
 
@@ -919,24 +1206,31 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
     }
 
+    // ================= MODES =================
     private fun applyButtonMode(rawMode: Int) {
-        currentMode = when (rawMode) {
+        val mode = when (rawMode) {
             1, 2, 3, 4 -> rawMode
             else -> ((rawMode - 1).mod(4)) + 1
         }
-        modeText = when (currentMode) {
-            1 -> "M1:Walk"
-            2 -> "M2:Locate"
-            3 -> "M3:SaveSpot"
-            else -> "M4:BeepsOnly"
-        }
+        handler.removeCallbacks(returnToBaseRunnable)
+        currentMode = mode
+        if (mode == 1 || mode == 4) baseMode = mode
+        modeText = modeLabel(mode)
+        lastPhrase = ""
+        refreshControls()
         updateHud()
 
-        when (currentMode) {
-            1 -> speakNow("Walk mode", force = true)
-            2 -> announceLocationAndNearestSpot()
-            3 -> saveCurrentSpot()
-            4 -> speakNow("Beeps only mode", force = true)
+        when (mode) {
+            1 -> speakNow(t("Walk mode", "وضع المشي"), force = true)
+            2 -> {
+                announceLocationAndNearestSpot()
+                handler.postDelayed(returnToBaseRunnable, RETURN_TO_BASE_MS)
+            }
+            3 -> {
+                saveCurrentSpot()
+                handler.postDelayed(returnToBaseRunnable, RETURN_TO_BASE_MS)
+            }
+            else -> speakNow(t("Beeps only mode", "وضع التنبيهات الصوتية فقط"), force = true)
         }
     }
 
@@ -951,7 +1245,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             val spotSummary = savedSpots.lastOrNull()?.let { " | Saved: ${it.name}" } ?: ""
             hudText.text = buildString {
                 append("BLE: $connectionState | Dist: $distanceText | $modeText$spotSummary")
-                append("\nYOLO (${inferMs.toInt()} ms): $detSummary | $voiceStatusText")
+                append("\nYOLO $modelName (${inferMs.toInt()} ms): $detSummary | $voiceStatusText")
                 append("\n$gpsText")
                 if (addressSummary != null) {
                     append(" — $addressSummary")
@@ -1119,8 +1413,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun scheduleReconnect() {
         if (!active) return
-        handler.removeCallbacksAndMessages(null)
-        handler.postDelayed({ startScan() }, 2000L)
+        handler.removeCallbacks(reconnectRunnable)
+        handler.postDelayed(reconnectRunnable, 2000L)
     }
 }
 
