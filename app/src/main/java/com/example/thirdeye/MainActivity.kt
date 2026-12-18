@@ -1140,12 +1140,18 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     @SuppressLint("MissingPermission")
-    private fun enableNotifications(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
-        g.setCharacteristicNotification(characteristic, true)
-        val descriptor = characteristic.getDescriptor(CCCD_UUID) ?: return
-        if (Build.VERSION.SDK_INT >= 33) g.writeDescriptor(descriptor, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
-        else { @Suppress("DEPRECATION") descriptor.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE; @Suppress("DEPRECATION") g.writeDescriptor(descriptor) }
+private fun enableNotifications(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
+    g.setCharacteristicNotification(characteristic, true)
+    val descriptor = characteristic.getDescriptor(CCCD_UUID) ?: return
+    if (Build.VERSION.SDK_INT >= 33) {
+        g.writeDescriptor(descriptor, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+    } else {
+        @Suppress("DEPRECATION")
+        descriptor.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+        @Suppress("DEPRECATION")
+        g.writeDescriptor(descriptor)
     }
+}
 
     private fun handleCharacteristic(uuid: UUID, bytes: ByteArray) {
         when (uuid) {
