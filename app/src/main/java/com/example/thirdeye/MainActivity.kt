@@ -1133,8 +1133,10 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             }
         }
         @Deprecated("Deprecated in Java")
-        override fun onCharacteristicChanged(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic) =
-            handleCharacteristic(characteristic.uuid, characteristic.value ?: return)
+        override fun onCharacteristicChanged(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
+            val value = characteristic.value ?: return
+            handleCharacteristic(characteristic.uuid, value)
+        }
         override fun onCharacteristicChanged(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray) =
             handleCharacteristic(characteristic.uuid, value)
     }
