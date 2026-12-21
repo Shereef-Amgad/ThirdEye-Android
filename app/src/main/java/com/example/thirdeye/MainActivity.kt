@@ -964,7 +964,7 @@ private val beepTickerRunnable = object : Runnable {
     fun triggerHeavyRoiCheck() {
         pendingHeavyRoiCheck = true
         runOnUiThread {
-            speak("Checking details")
+            try { tts?.speak("Checking details", android.speech.tts.TextToSpeech.QUEUE_FLUSH, null, "roi_check") } catch (_: Throwable) {}
             updateHud()
         }
     }
@@ -992,6 +992,11 @@ private val beepTickerRunnable = object : Runnable {
             }
             return null
         }
+    }
+
+    private fun runInterpreterDetections(interp: Interpreter, bitmap: android.graphics.Bitmap): List<Detection> {
+        // TODO: Wire this to your real TFLite/LiteRT decoder for `interp` on `bitmap`
+        return emptyList()
     }
 
     private fun runTwoStageHeavyCheck(fullFrame: android.graphics.Bitmap, fastDets: List<Detection>): List<Detection> {
