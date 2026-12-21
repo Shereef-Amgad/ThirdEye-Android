@@ -118,13 +118,12 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         val BUTTON_UUID: UUID  = UUID.fromString("6e400003-b5a3-f393-e0a9-e50e24dcca9e")
         val CCCD_UUID: UUID    = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
-        private val MODEL_CANDIDATES = listOf(
-            "yolo26x.tflite",
-            "yolo11x.tflite",
-            "yolov8x.tflite",
-            "yolov8s.tflite",
-            "yolov8n.tflite"
-        )
+        private const val USE_HEAVY_YOLO26X = false
+    private val MODEL_CANDIDATES = if (USE_HEAVY_YOLO26X) {
+        listOf("yolo26x.tflite", "yolo26m.tflite", "yolov8m.tflite", "yolov8s.tflite", "yolov8n.tflite")
+    } else {
+        listOf("yolo26m.tflite", "yolov8m.tflite", "yolov8s.tflite", "yolov8n.tflite", "yolo26x.tflite")
+    }
         private const val LABELS_FILE = "labels.txt"
         private const val IMG_SIZE = 416
         private const val NUM_CLASSES = 80
@@ -200,7 +199,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private val inputBuffer: ByteBuffer =
         ByteBuffer.allocateDirect(4 * 3 * IMG_SIZE * IMG_SIZE).order(ByteOrder.nativeOrder())
     private val outputArray = Array(1) { Array(4 + NUM_CLASSES) { FloatArray(NUM_BOXES) } }
-    private var latestDetections: List<Detection> = emptyList()
+    @Volatile private var latestDetections: List<Detection> = emptyList()
     private var inferMs: Float = 0f
 
     private var tts: TextToSpeech? = null
@@ -232,6 +231,14 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     ).map { norm(it) + " " }.sortedByDescending { it.length }
 
     private val reconnectRunnable = Runnable { startScan() }
+private val beepTickerRunnable = object : Runnable {
+    override fun run() {
+        if (active) {
+            tickProximityBeeps()
+            handler.postDelayed(this, 100L)
+        }
+    }
+}
     private val restartVoiceRunnable = Runnable {
         if (active && !isSpeaking && hasAudioPermission()) {
             startVoiceCommandListening()
@@ -487,7 +494,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                         SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
                             clientErrorStreak++
                             recreateSpeechRecognizer()
-                            minOf(10000L, 2000L * clientErrorStreak)
+                            minOf(20000L, 4000L * clientErrorStreak)
                         }
                         SpeechRecognizer.ERROR_NO_MATCH,
                         SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
@@ -737,6 +744,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     override fun onDestroy() {
         active = false
+        handler.removeCallbacks(beepTickerRunnable)
         handler.removeCallbacksAndMessages(null)
         stopLocationUpdates()
         stopVoiceCommandListening()
@@ -805,7 +813,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             updateHud()
             return
         }
-        if (!active) { active = true; startScan() }
+        if (!active) { active = true; startScan(); handler.removeCallbacks(beepTickerRunnable); handler.post(beepTickerRunnable) }
     }
 
     private fun startCamera() {
@@ -949,7 +957,36 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         return inter / (areaA + areaB - inter + 1e-6f)
     }
 
-    private fun evaluateWarningsAndBeeps(detections: List<Detection>) {
+    private fun estimateDistanceFromYolo(dets: List<Detection>): Float? {
+    val focus = dets.firstOrNull { it.zone == "center" } ?: dets.firstOrNull() ?: return null
+    if (focus.areaFrac < 0.08f) return null
+    return (220f / kotlin.math.sqrt(focus.areaFrac.coerceIn(0.08f, 0.9f))).coerceIn(35f, 150f)
+}
+
+private fun tickProximityBeeps() {
+    if (isSpeaking) return
+    val now = System.currentTimeMillis()
+    val dets = latestDetections
+    val focusDet = dets.firstOrNull { it.zone == "center" } ?: dets.firstOrNull()
+    val dist = distanceCm ?: estimateDistanceFromYolo(dets) ?: return
+    if (dist !in 0f..BEEP_MAX_CM) return
+
+    val tt = ((dist - BEEP_MIN_CM) / (BEEP_MAX_CM - BEEP_MIN_CM)).coerceIn(0f, 1f)
+    val interval = BEEP_FAST_MS + (tt * (BEEP_SLOW_MS - BEEP_FAST_MS)).toLong()
+    if (now - lastBeepMs >= interval) {
+        lastBeepMs = now
+        val panX = focusDet?.midX ?: 0.5f
+        val freq = when {
+            dist < WALL_DIST_CM -> 1560
+            dist < URGENT_CM -> 1320
+            else -> 880
+        }
+        val dur = if (dist < URGENT_CM) 85 else 65
+        playSpatialTone(freq, dur, panX)
+    }
+}
+
+private fun evaluateWarningsAndBeeps(detections: List<Detection>) {
         val now = System.currentTimeMillis()
         val dist = distanceCm
         val isVeryCloseSurface = dist != null && dist in 0f..WALL_DIST_CM
