@@ -195,6 +195,10 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var interpreter: Interpreter? = null
     private var modelName = "none"
     private var lastModelError: String? = null
+    private var heavyInterpreter: Interpreter? = null
+    private var heavyModelName: String = "none"
+    @Volatile private var pendingHeavyRoiCheck: Boolean = false
+    private val heavyLock = Any()
     private var labels: List<String> = emptyList()
     private val inputBuffer: ByteBuffer =
         ByteBuffer.allocateDirect(4 * 3 * IMG_SIZE * IMG_SIZE).order(ByteOrder.nativeOrder())
@@ -955,6 +959,75 @@ private val beepTickerRunnable = object : Runnable {
         val areaA = (a.right - a.left) * (a.bottom - a.top)
         val areaB = (b.right - b.left) * (b.bottom - b.top)
         return inter / (areaA + areaB - inter + 1e-6f)
+    }
+
+    fun triggerHeavyRoiCheck() {
+        pendingHeavyRoiCheck = true
+        runOnUiThread {
+            speak("Checking details")
+            updateHud()
+        }
+    }
+
+    private fun loadHeavyInterpreterIfNeeded(): Interpreter? {
+        synchronized(heavyLock) {
+            heavyInterpreter?.let { return it }
+            for (name in HEAVY_MODEL_CANDIDATES) {
+                try {
+                    val afd = assets.openFd(name)
+                    java.io.FileInputStream(afd.fileDescriptor).use { fis ->
+                        val mapped = fis.channel.map(
+                            java.nio.channels.FileChannel.MapMode.READ_ONLY,
+                            afd.startOffset,
+                            afd.declaredLength
+                        )
+                        heavyInterpreter = Interpreter(mapped, Interpreter.Options().apply { numThreads = 4 })
+                    }
+                    heavyModelName = name
+                    android.util.Log.i("ThirdEye", "Loaded heavy ROI model: $name")
+                    return heavyInterpreter
+                } catch (t: Throwable) {
+                    android.util.Log.e("ThirdEye", "Failed loading heavy model $name", t)
+                }
+            }
+            return null
+        }
+    }
+
+    private fun runTwoStageHeavyCheck(fullFrame: android.graphics.Bitmap, fastDets: List<Detection>): List<Detection> {
+        val interp = loadHeavyInterpreterIfNeeded() ?: return fastDets
+        val anchorDet = fastDets.firstOrNull { it.zone == "center" } ?: fastDets.firstOrNull()
+        val pad = 0.18f
+        val roi = if (anchorDet != null) {
+            android.graphics.RectF(
+                (anchorDet.rectNorm.left - pad).coerceIn(0f, 0.85f),
+                (anchorDet.rectNorm.top - pad).coerceIn(0f, 0.85f),
+                (anchorDet.rectNorm.right + pad).coerceIn(0.15f, 1f),
+                (anchorDet.rectNorm.bottom + pad).coerceIn(0.15f, 1f)
+            )
+        } else {
+            android.graphics.RectF(0.15f, 0.15f, 0.85f, 0.85f)
+        }
+
+        val left = (roi.left * fullFrame.width).toInt().coerceIn(0, fullFrame.width - 1)
+        val top = (roi.top * fullFrame.height).toInt().coerceIn(0, fullFrame.height - 1)
+        val w = ((roi.right - roi.left) * fullFrame.width).toInt().coerceIn(1, fullFrame.width - left)
+        val h = ((roi.bottom - roi.top) * fullFrame.height).toInt().coerceIn(1, fullFrame.height - top)
+
+        val crop = android.graphics.Bitmap.createBitmap(fullFrame, left, top, w, h)
+        // Reuse your existing interpreter inference helper on `crop`, then remap boxes:
+        // x_full = roi.left + x_crop * (roi.right - roi.left)
+        val refined = runInterpreterDetections(interp, crop).map { det ->
+            val mappedRect = android.graphics.RectF(
+                roi.left + det.rectNorm.left * (roi.right - roi.left),
+                roi.top + det.rectNorm.top * (roi.bottom - roi.top),
+                roi.left + det.rectNorm.right * (roi.right - roi.left),
+                roi.top + det.rectNorm.bottom * (roi.bottom - roi.top)
+            )
+            det.copy(rectNorm = mappedRect)
+        }
+        crop.recycle()
+        return if (refined.isNotEmpty()) refined else fastDets
     }
 
     private fun estimateDistanceFromYolo(dets: List<Detection>): Float? {
