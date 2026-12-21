@@ -195,6 +195,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private var interpreter: Interpreter? = null
     private var modelName = "none"
+    private var lastModelError: String? = null
     private var labels: List<String> = emptyList()
     private val inputBuffer: ByteBuffer =
         ByteBuffer.allocateDirect(4 * 3 * IMG_SIZE * IMG_SIZE).order(ByteOrder.nativeOrder())
@@ -627,6 +628,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         try {
             labels = assets.open(LABELS_FILE).bufferedReader().readLines().map { it.trim() }.filter { it.isNotEmpty() }
         } catch (_: Exception) { labels = emptyList() }
+        val errors = mutableListOf<String>()
         for (name in MODEL_CANDIDATES) {
             try {
                 val afd = assets.openFd(name)
@@ -635,12 +637,16 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     interpreter = Interpreter(mapped, Interpreter.Options().apply { numThreads = 4 })
                 }
                 modelName = name
+                lastModelError = null
                 android.util.Log.i("ThirdEye", "Loaded model: $name")
                 return
             } catch (t: Throwable) {
+                val msg = "$name: ${t.javaClass.simpleName}: ${t.message}"
+                errors.add(msg)
                 android.util.Log.e("ThirdEye", "Failed loading $name", t)
             }
         }
+        lastModelError = errors.lastOrNull() ?: "no candidates tried"
         connectionState = "Model load error: no model in assets"
         updateHud()
     }
@@ -1073,6 +1079,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             hudText.text = buildString {
                 append("BLE: $connectionState | Dist: $distanceText | $modeText$spotSummary")
                 append("\nYOLO $modelName (${inferMs.toInt()} ms): $detSummary | $voiceStatusText")
+                if (interpreter == null && lastModelError != null) append("\nErr: $lastModelError")
                 append("\n$gpsText")
                 if (addressSummary != null) append(" — $addressSummary")
             }
