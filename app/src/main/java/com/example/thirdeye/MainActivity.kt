@@ -960,7 +960,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 depthInferMs = (System.nanoTime() - d0) / 1_000_000f
                 depthModelStatus = "ok"
             } catch (t: Throwable) {
-                depthModelStatus = "runErr: ${t.javaClass.simpleName}"
+                depthModelStatus = "runErr: ${t.javaClass.simpleName}: ${t.message?.take(36)}"
                 Log.e("ThirdEye", "Depth inference failed", t)
             } finally {
                 snap.recycle()
