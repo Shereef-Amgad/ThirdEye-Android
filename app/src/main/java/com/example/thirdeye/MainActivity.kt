@@ -635,8 +635,11 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     interpreter = Interpreter(mapped, Interpreter.Options().apply { numThreads = 4 })
                 }
                 modelName = name
+                android.util.Log.i("ThirdEye", "Loaded model: $name")
                 return
-            } catch (_: Exception) {}
+            } catch (t: Throwable) {
+                android.util.Log.e("ThirdEye", "Failed loading $name", t)
+            }
         }
         connectionState = "Model load error: no model in assets"
         updateHud()
