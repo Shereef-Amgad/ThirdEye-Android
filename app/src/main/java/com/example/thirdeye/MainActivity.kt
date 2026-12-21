@@ -127,7 +127,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         } else {
             listOf("yolo26s.tflite", "yolov8s.tflite", "yolov8n.tflite")
         }
-        private const val DEPTH_MODEL_ASSET = "depth_anything_v2_small_wi8_afp32.tflite"
+        private const val DEPTH_MODEL_ASSET = "depth_anything_v2_small.tflite"
         private const val DEPTH_INTERVAL_MS = 650L
 
         private const val LABELS_FILE = "labels.txt"
@@ -437,7 +437,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             Log.i("ThirdEye", "Loaded depth model: $DEPTH_MODEL_ASSET")
         } catch (t: Throwable) {
             depthEstimator = null
-            depthModelStatus = "err: ${t.javaClass.simpleName}: ${t.message?.take(48)}"
+            depthModelStatus = "off (BLE+YOLO)"
             Log.e("ThirdEye", "Failed loading depth model $DEPTH_MODEL_ASSET", t)
         }
     }
