@@ -437,7 +437,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             Log.i("ThirdEye", "Loaded depth model: $DEPTH_MODEL_ASSET")
         } catch (t: Throwable) {
             depthEstimator = null
-            depthModelStatus = "err: ${t.javaClass.simpleName}"
+            depthModelStatus = "err: ${t.javaClass.simpleName}: ${t.message?.take(48)}"
             Log.e("ThirdEye", "Failed loading depth model $DEPTH_MODEL_ASSET", t)
         }
     }
