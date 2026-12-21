@@ -122,7 +122,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private val MODEL_CANDIDATES = if (USE_HEAVY_YOLO26X) {
         listOf("yolo26x.tflite", "yolo26m.tflite", "yolov8m.tflite", "yolov8s.tflite", "yolov8n.tflite")
     } else {
-        listOf("yolo26m.tflite", "yolov8m.tflite", "yolov8s.tflite", "yolov8n.tflite", "yolo26x.tflite")
+        listOf("yolo26s.tflite", "yolov8s.tflite", "yolov8n.tflite")
     }
         private const val LABELS_FILE = "labels.txt"
         private const val IMG_SIZE = 416
@@ -199,6 +199,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var heavyModelName: String = "none"
     @Volatile private var pendingHeavyRoiCheck: Boolean = false
     private val heavyLock = Any()
+    private var lastSpokenText: String = ""
+    private var lastSpokenAtMs: Long = 0L
+    private val ttsCooldownMs: Long = 2600L
     private var labels: List<String> = emptyList()
     private val inputBuffer: ByteBuffer =
         ByteBuffer.allocateDirect(4 * 3 * IMG_SIZE * IMG_SIZE).order(ByteOrder.nativeOrder())
@@ -962,9 +965,9 @@ private val beepTickerRunnable = object : Runnable {
     }
 
     fun triggerHeavyRoiCheck() {
-        pendingHeavyRoiCheck = true
+        pendingHeavyRoiCheck = false
         runOnUiThread {
-            try { tts?.speak("Checking details", android.speech.tts.TextToSpeech.QUEUE_FLUSH, null, "roi_check") } catch (_: Throwable) {}
+            speakCalm("Checking details")
             updateHud()
         }
     }
@@ -1034,6 +1037,23 @@ private val beepTickerRunnable = object : Runnable {
         }
         crop.recycle()
         return if (refined.isNotEmpty()) refined else fastDets
+    }
+
+    private fun speakCalm(text: String, force: Boolean = false) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (!force) {
+            if (clean == lastSpokenText && (now - lastSpokenAtMs) < 5500L) return
+            if ((now - lastSpokenAtMs) < ttsCooldownMs) return
+        }
+        lastSpokenText = clean
+        lastSpokenAtMs = now
+        try {
+            tts?.setSpeechRate(0.92f)
+            tts?.setPitch(0.98f)
+            tts?.speak(clean, android.speech.tts.TextToSpeech.QUEUE_FLUSH, null, "thirdeye_calm")
+        } catch (_: Throwable) {}
     }
 
     private fun estimateDistanceFromYolo(dets: List<Detection>): Float? {
