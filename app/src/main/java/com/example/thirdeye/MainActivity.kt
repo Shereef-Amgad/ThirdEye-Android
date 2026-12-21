@@ -972,7 +972,8 @@ private val beepTickerRunnable = object : Runnable {
     private fun loadHeavyInterpreterIfNeeded(): Interpreter? {
         synchronized(heavyLock) {
             heavyInterpreter?.let { return it }
-            for (name in HEAVY_MODEL_CANDIDATES) {
+            val heavyCandidates = listOf("yolo26m.tflite", "yolov8m.tflite")
+            for (name in heavyCandidates) {
                 try {
                     val afd = assets.openFd(name)
                     java.io.FileInputStream(afd.fileDescriptor).use { fis ->
