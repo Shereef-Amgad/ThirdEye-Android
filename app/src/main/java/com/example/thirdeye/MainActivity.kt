@@ -36,11 +36,13 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
+import android.os.SystemClock
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.util.Log
 import android.util.Size
 import android.view.Gravity
 import android.view.View
@@ -71,6 +73,7 @@ import java.util.ArrayDeque
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
 import kotlin.math.max
 import kotlin.math.min
@@ -119,11 +122,14 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         val CCCD_UUID: UUID    = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
         private const val USE_HEAVY_YOLO26X = false
-    private val MODEL_CANDIDATES = if (USE_HEAVY_YOLO26X) {
-        listOf("yolo26x.tflite", "yolo26m.tflite", "yolov8m.tflite", "yolov8s.tflite", "yolov8n.tflite")
-    } else {
-        listOf("yolo26s.tflite", "yolov8s.tflite", "yolov8n.tflite")
-    }
+        private val MODEL_CANDIDATES = if (USE_HEAVY_YOLO26X) {
+            listOf("yolo26x.tflite", "yolo26m.tflite", "yolov8m.tflite", "yolov8s.tflite", "yolov8n.tflite")
+        } else {
+            listOf("yolo26s.tflite", "yolov8s.tflite", "yolov8n.tflite")
+        }
+        private const val DEPTH_MODEL_ASSET = "depth_anything_v2_small_wi8_afp32.tflite"
+        private const val DEPTH_INTERVAL_MS = 650L
+
         private const val LABELS_FILE = "labels.txt"
         private const val IMG_SIZE = 416
         private const val NUM_CLASSES = 80
@@ -144,8 +150,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         private const val CLOSE_DIST_CM = 150.0f
         private const val URGENT_CM = 80.0f
 
-        private const val SPEAK_INTERVAL_MS = 2000L
-        private const val CHANGE_MIN_GAP_MS = 2000L
+        private const val SPEAK_INTERVAL_MS = 2600L
+        private const val CHANGE_MIN_GAP_MS = 2200L
         private const val RETURN_TO_BASE_MS = 6000L
         private const val CONFIRM_WINDOW = 4
         private const val CONFIRM_HITS = 2
@@ -166,6 +172,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private val handler = Handler(Looper.getMainLooper())
     private val analysisExecutor = Executors.newSingleThreadExecutor()
+    private val depthExecutor = Executors.newSingleThreadExecutor()
     private val audioExecutor = Executors.newSingleThreadExecutor()
     private val geoExecutor = Executors.newSingleThreadExecutor()
 
@@ -199,6 +206,14 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var heavyModelName: String = "none"
     @Volatile private var pendingHeavyRoiCheck: Boolean = false
     private val heavyLock = Any()
+
+    private var depthEstimator: DepthEstimator? = null
+    private var depthModelStatus = "not loaded"
+    private val depthBusy = AtomicBoolean(false)
+    @Volatile private var lastDepthRunMs = 0L
+    @Volatile private var latestClearLane: ClearLane = ClearLane.CENTER
+    @Volatile private var depthInferMs: Float = 0f
+
     private var lastSpokenText: String = ""
     private var lastSpokenAtMs: Long = 0L
     private val ttsCooldownMs: Long = 2600L
@@ -229,6 +244,10 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private val kwSave = listOf("save spot", "save location", "mark spot", "mode 3", "mode three", "احفظ المكان", "وضع 3").map { norm(it) }
     private val kwBeeps = listOf("beeps only", "beep mode", "quiet mode", "mute", "mode 4", "mode four", "صافرات", "وضع 4").map { norm(it) }
     private val kwNavMode = listOf("nav mode", "navigation mode", "directions mode", "mode 5", "mode five", "وضع الملاحة", "وضع 5").map { norm(it) }
+    private val kwWhatAhead = listOf(
+        "what is in front of me", "whats in front of me", "what's ahead", "what do you see",
+        "mode 7", "mode seven", "ايه قدامي", "ايه اللي قدامي", "ماذا امامي", "ماذا يوجد امامي"
+    ).map { norm(it) }
     private val kwWhere = listOf("where am i", "my location", "gps", "coordinates", "انا فين", "موقعي", "مكاني").map { norm(it) }
     private val kwLastSpot = listOf("last spot", "saved spot", "my spot", "اخر مكان", "المكان المحفوظ").map { norm(it) }
     private val navPrefixes = listOf(
@@ -238,21 +257,21 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     ).map { norm(it) + " " }.sortedByDescending { it.length }
 
     private val reconnectRunnable = Runnable { startScan() }
-private val beepTickerRunnable = object : Runnable {
-    override fun run() {
-        if (active) {
-            tickProximityBeeps()
-            handler.postDelayed(this, 100L)
+    private val beepTickerRunnable = object : Runnable {
+        override fun run() {
+            if (active) {
+                tickProximityBeeps()
+                handler.postDelayed(this, 100L)
+            }
         }
     }
-}
     private val restartVoiceRunnable = Runnable {
         if (active && !isSpeaking && hasAudioPermission()) {
             startVoiceCommandListening()
         }
     }
     private val returnToBaseRunnable = Runnable {
-        if (currentMode == 2 || currentMode == 3) {
+        if (currentMode == 2 || currentMode == 3 || currentMode == 7) {
             currentMode = baseMode
             modeText = modeLabel(currentMode)
             lastPhrase = ""
@@ -310,7 +329,9 @@ private val beepTickerRunnable = object : Runnable {
         2 -> "M2:Locate"
         3 -> "M3:SaveSpot"
         4 -> "M4:BeepsOnly"
-        else -> "M5:Nav"
+        5 -> "M5:Nav"
+        7 -> "M7:WhatAhead"
+        else -> "M1:Walk"
     }
 
     private fun buildControls(): LinearLayout {
@@ -327,7 +348,8 @@ private val beepTickerRunnable = object : Runnable {
             Triple(2, "M2\nLocate", "Mode 2, locate"),
             Triple(3, "M3\nSave", "Mode 3, save spot"),
             Triple(4, "M4\nBeeps", "Mode 4, beeps only"),
-            Triple(5, "M5\nNav", "Mode 5, directions")
+            Triple(5, "M5\nNav", "Mode 5, directions"),
+            Triple(7, "M7\nAhead", "Mode 7, what is in front of me")
         )
         for ((mode, label, desc) in defs) {
             val b = Button(this).apply {
@@ -357,9 +379,11 @@ private val beepTickerRunnable = object : Runnable {
     }
 
     private fun refreshControls() {
+        val defs = listOf(1, 2, 3, 4, 5, 7)
         runOnUiThread {
             modeButtons.forEachIndexed { i, b ->
-                b.setBackgroundColor(if (currentMode == i + 1) 0xFF2E7D32.toInt() else 0xFF424242.toInt())
+                val modeVal = defs.getOrElse(i) { i + 1 }
+                b.setBackgroundColor(if (currentMode == modeVal) 0xFF2E7D32.toInt() else 0xFF424242.toInt())
             }
             if (::langButton.isInitialized) {
                 langButton.text = if (speechLang == "ar") "اللغة: العربية  |  tap for English" else "Language: English  |  اضغط للعربية"
@@ -400,8 +424,22 @@ private val beepTickerRunnable = object : Runnable {
         tts = TextToSpeech(this, this)
         locationManager = getSystemService(LOCATION_SERVICE) as LocationManager
         loadModelAndLabels()
+        loadDepthEstimator()
+
         btAdapter = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
         permissionLauncher.launch(neededPermissions)
+    }
+
+    private fun loadDepthEstimator() {
+        try {
+            depthEstimator = DepthEstimator(this, DEPTH_MODEL_ASSET)
+            depthModelStatus = "loaded"
+            Log.i("ThirdEye", "Loaded depth model: $DEPTH_MODEL_ASSET")
+        } catch (t: Throwable) {
+            depthEstimator = null
+            depthModelStatus = "err: ${t.javaClass.simpleName}"
+            Log.e("ThirdEye", "Failed loading depth model $DEPTH_MODEL_ASSET", t)
+        }
     }
 
     private fun applyTtsLanguage(): Boolean {
@@ -600,6 +638,7 @@ private val beepTickerRunnable = object : Runnable {
         val all = norm(matches.joinToString(" "))
         if (all.isBlank()) return false
         return when {
+            hit(all, kwWhatAhead) -> { applyButtonMode(7); true }
             hit(all, kwLangArabic) -> { setSpeechLanguage("ar"); true }
             hit(all, kwLangEnglish) -> { setSpeechLanguage("en"); true }
             hit(all, kwNavMode) -> { applyButtonMode(5); true }
@@ -610,6 +649,34 @@ private val beepTickerRunnable = object : Runnable {
             hit(all, kwWalk) -> { applyButtonMode(1); true }
             else -> false
         }
+    }
+
+    private fun announceObjectsAhead() {
+        val dets = latestDetections
+        val distPartEn = distanceCm?.takeIf { it > 0f }?.let { ", about ${it.roundToInt()} centimeters" } ?: ""
+        val distPartAr = distanceCm?.takeIf { it > 0f }?.let { "، حوالي ${it.roundToInt()} سم" } ?: ""
+        if (dets.isEmpty()) {
+            speakNow(t("Nothing clear detected ahead$distPartEn", "لا يوجد جسم واضح أمامي$distPartAr"), force = true)
+            return
+        }
+        val top = dets.take(3)
+        val summaryEn = top.joinToString(", ") { det ->
+            val zoneEn = when (det.zone) {
+                "left" -> "on the left"
+                "right" -> "on the right"
+                else -> "ahead"
+            }
+            "${det.label} $zoneEn"
+        }
+        val summaryAr = top.joinToString("، ") { det ->
+            val zoneAr = when (det.zone) {
+                "left" -> "على اليسار"
+                "right" -> "على اليمين"
+                else -> "أمامك"
+            }
+            "${det.label} $zoneAr"
+        }
+        speakNow(t("I see $summaryEn$distPartEn", "أرى $summaryAr$distPartAr"), force = true)
     }
 
     private fun findSpot(dest: String): SavedSpot? {
@@ -652,12 +719,12 @@ private val beepTickerRunnable = object : Runnable {
                 }
                 modelName = name
                 lastModelError = null
-                android.util.Log.i("ThirdEye", "Loaded model: $name")
+                Log.i("ThirdEye", "Loaded model: $name")
                 return
             } catch (t: Throwable) {
                 val msg = "$name: ${t.javaClass.simpleName}: ${t.message}"
                 errors.add(msg)
-                android.util.Log.e("ThirdEye", "Failed loading $name", t)
+                Log.e("ThirdEye", "Failed loading $name", t)
             }
         }
         lastModelError = errors.lastOrNull() ?: "no candidates tried"
@@ -759,11 +826,14 @@ private val beepTickerRunnable = object : Runnable {
         stopScan()
         closeGatt()
         analysisExecutor.shutdown()
+        depthExecutor.shutdown()
         audioExecutor.shutdown()
         geoExecutor.shutdown()
         tts?.stop()
         tts?.shutdown()
         interpreter?.close()
+        heavyInterpreter?.close()
+        depthEstimator?.close()
         super.onDestroy()
     }
 
@@ -856,6 +926,9 @@ private val beepTickerRunnable = object : Runnable {
                     if (it != rawBitmap) rawBitmap.recycle()
                 }
             } else rawBitmap
+
+            scheduleDepthIfDue(uprightBitmap)
+
             val scaledBitmap = Bitmap.createScaledBitmap(uprightBitmap, IMG_SIZE, IMG_SIZE, true)
             if (scaledBitmap != uprightBitmap) uprightBitmap.recycle()
             fillNchwBuffer(scaledBitmap)
@@ -868,6 +941,31 @@ private val beepTickerRunnable = object : Runnable {
             updateHud()
         } finally {
             imageProxy.close()
+        }
+    }
+
+    private fun scheduleDepthIfDue(uprightBitmap: Bitmap) {
+        val estimator = depthEstimator ?: return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastDepthRunMs < DEPTH_INTERVAL_MS) return
+        if (!depthBusy.compareAndSet(false, true)) return
+
+        lastDepthRunMs = now
+        val snap = uprightBitmap.copy(Bitmap.Config.ARGB_8888, false)
+        depthExecutor.execute {
+            try {
+                val d0 = System.nanoTime()
+                val lane = estimator.findClearLane(snap)
+                latestClearLane = lane
+                depthInferMs = (System.nanoTime() - d0) / 1_000_000f
+                depthModelStatus = "ok"
+            } catch (t: Throwable) {
+                depthModelStatus = "runErr: ${t.javaClass.simpleName}"
+                Log.e("ThirdEye", "Depth inference failed", t)
+            } finally {
+                snap.recycle()
+                depthBusy.set(false)
+            }
         }
     }
 
@@ -979,70 +1077,29 @@ private val beepTickerRunnable = object : Runnable {
             for (name in heavyCandidates) {
                 try {
                     val afd = assets.openFd(name)
-                    java.io.FileInputStream(afd.fileDescriptor).use { fis ->
+                    FileInputStream(afd.fileDescriptor).use { fis ->
                         val mapped = fis.channel.map(
-                            java.nio.channels.FileChannel.MapMode.READ_ONLY,
+                            FileChannel.MapMode.READ_ONLY,
                             afd.startOffset,
                             afd.declaredLength
                         )
                         heavyInterpreter = Interpreter(mapped, Interpreter.Options().apply { numThreads = 4 })
                     }
                     heavyModelName = name
-                    android.util.Log.i("ThirdEye", "Loaded heavy ROI model: $name")
+                    Log.i("ThirdEye", "Loaded heavy ROI model: $name")
                     return heavyInterpreter
                 } catch (t: Throwable) {
-                    android.util.Log.e("ThirdEye", "Failed loading heavy model $name", t)
+                    Log.e("ThirdEye", "Failed loading heavy model $name", t)
                 }
             }
             return null
         }
     }
 
-    private fun runInterpreterDetections(interp: Interpreter, bitmap: android.graphics.Bitmap): List<Detection> {
-        // TODO: Wire this to your real TFLite/LiteRT decoder for `interp` on `bitmap`
-        return emptyList()
-    }
-
-    private fun runTwoStageHeavyCheck(fullFrame: android.graphics.Bitmap, fastDets: List<Detection>): List<Detection> {
-        val interp = loadHeavyInterpreterIfNeeded() ?: return fastDets
-        val anchorDet = fastDets.firstOrNull { it.zone == "center" } ?: fastDets.firstOrNull()
-        val pad = 0.18f
-        val roi = if (anchorDet != null) {
-            android.graphics.RectF(
-                (anchorDet.rectNorm.left - pad).coerceIn(0f, 0.85f),
-                (anchorDet.rectNorm.top - pad).coerceIn(0f, 0.85f),
-                (anchorDet.rectNorm.right + pad).coerceIn(0.15f, 1f),
-                (anchorDet.rectNorm.bottom + pad).coerceIn(0.15f, 1f)
-            )
-        } else {
-            android.graphics.RectF(0.15f, 0.15f, 0.85f, 0.85f)
-        }
-
-        val left = (roi.left * fullFrame.width).toInt().coerceIn(0, fullFrame.width - 1)
-        val top = (roi.top * fullFrame.height).toInt().coerceIn(0, fullFrame.height - 1)
-        val w = ((roi.right - roi.left) * fullFrame.width).toInt().coerceIn(1, fullFrame.width - left)
-        val h = ((roi.bottom - roi.top) * fullFrame.height).toInt().coerceIn(1, fullFrame.height - top)
-
-        val crop = android.graphics.Bitmap.createBitmap(fullFrame, left, top, w, h)
-        // Reuse your existing interpreter inference helper on `crop`, then remap boxes:
-        // x_full = roi.left + x_crop * (roi.right - roi.left)
-        val refined = runInterpreterDetections(interp, crop).map { det ->
-            val mappedRect = android.graphics.RectF(
-                roi.left + det.rectNorm.left * (roi.right - roi.left),
-                roi.top + det.rectNorm.top * (roi.bottom - roi.top),
-                roi.left + det.rectNorm.right * (roi.right - roi.left),
-                roi.top + det.rectNorm.bottom * (roi.bottom - roi.top)
-            )
-            det.copy(rectNorm = mappedRect)
-        }
-        crop.recycle()
-        return if (refined.isNotEmpty()) refined else fastDets
-    }
-
     private fun speakCalm(text: String, force: Boolean = false) {
         val clean = text.trim()
         if (clean.isEmpty()) return
-        val now = android.os.SystemClock.elapsedRealtime()
+        val now = SystemClock.elapsedRealtime()
         if (!force) {
             if (clean == lastSpokenText && (now - lastSpokenAtMs) < 5500L) return
             if ((now - lastSpokenAtMs) < ttsCooldownMs) return
@@ -1052,59 +1109,58 @@ private val beepTickerRunnable = object : Runnable {
         try {
             tts?.setSpeechRate(0.92f)
             tts?.setPitch(0.98f)
-            tts?.speak(clean, android.speech.tts.TextToSpeech.QUEUE_FLUSH, null, "thirdeye_calm")
+            tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "thirdeye_calm")
         } catch (_: Throwable) {}
     }
 
     private fun estimateDistanceFromYolo(dets: List<Detection>): Float? {
-    val focus = dets.firstOrNull { it.zone == "center" } ?: dets.firstOrNull() ?: return null
-    if (focus.areaFrac < 0.08f) return null
-    return (220f / kotlin.math.sqrt(focus.areaFrac.coerceIn(0.08f, 0.9f))).coerceIn(35f, 150f)
-}
-
-private fun tickProximityBeeps() {
-    if (isSpeaking) return
-    val now = System.currentTimeMillis()
-    val dets = latestDetections
-    val focusDet = dets.firstOrNull { it.zone == "center" } ?: dets.firstOrNull()
-    val dist = distanceCm ?: estimateDistanceFromYolo(dets) ?: return
-    if (dist !in 0f..BEEP_MAX_CM) return
-
-    val tt = ((dist - BEEP_MIN_CM) / (BEEP_MAX_CM - BEEP_MIN_CM)).coerceIn(0f, 1f)
-    val interval = BEEP_FAST_MS + (tt * (BEEP_SLOW_MS - BEEP_FAST_MS)).toLong()
-    if (now - lastBeepMs >= interval) {
-        lastBeepMs = now
-        val panX = focusDet?.midX ?: 0.5f
-        val freq = when {
-            dist < WALL_DIST_CM -> 1560
-            dist < URGENT_CM -> 1320
-            else -> 880
-        }
-        val dur = if (dist < URGENT_CM) 85 else 65
-        playSpatialTone(freq, dur, panX)
+        val focus = dets.firstOrNull { it.zone == "center" } ?: dets.firstOrNull() ?: return null
+        if (focus.areaFrac < 0.08f) return null
+        return (220f / kotlin.math.sqrt(focus.areaFrac.coerceIn(0.08f, 0.9f))).coerceIn(35f, 150f)
     }
-}
 
-private fun evaluateWarningsAndBeeps(detections: List<Detection>) {
+    private fun tickProximityBeeps() {
+        if (isSpeaking) return
+        val now = System.currentTimeMillis()
+        val dets = latestDetections
+        val focusDet = dets.firstOrNull { it.zone == "center" } ?: dets.firstOrNull()
+        val dist = distanceCm ?: estimateDistanceFromYolo(dets) ?: return
+        if (dist !in 0f..BEEP_MAX_CM) return
+
+        val tt = ((dist - BEEP_MIN_CM) / (BEEP_MAX_CM - BEEP_MIN_CM)).coerceIn(0f, 1f)
+        val interval = BEEP_FAST_MS + (tt * (BEEP_SLOW_MS - BEEP_FAST_MS)).toLong()
+        if (now - lastBeepMs >= interval) {
+            lastBeepMs = now
+            val panX = focusDet?.midX ?: 0.5f
+            val freq = when {
+                dist < WALL_DIST_CM -> 1560
+                dist < URGENT_CM -> 1320
+                else -> 880
+            }
+            val dur = if (dist < URGENT_CM) 85 else 65
+            playSpatialTone(freq, dur, panX)
+        }
+    }
+
+    private fun evaluateWarningsAndBeeps(detections: List<Detection>) {
         val now = System.currentTimeMillis()
         val dist = distanceCm
+        val lane = latestClearLane
         val isVeryCloseSurface = dist != null && dist in 0f..WALL_DIST_CM
 
         val centerDet = detections.firstOrNull { it.zone == "center" }
         val confirmedClose = dist != null && dist < CLOSE_DIST_CM
         val centerValid = centerDet != null && (confirmedClose || centerDet.areaFrac >= CENTER_ALONE_MIN_AREA)
 
-        recentCenterHits.addLast(centerValid || isVeryCloseSurface)
+        recentCenterHits.addLast(centerValid || isVeryCloseSurface || lane == ClearLane.BLOCKED)
         while (recentCenterHits.size > CONFIRM_WINDOW) recentCenterHits.removeFirst()
         val hits = recentCenterHits.count { it }
 
-        val activeDet = when {
-            centerDet != null && (hits >= CONFIRM_HITS || centerDet.conf >= 0.65f) -> centerDet
-            isVeryCloseSurface && centerDet == null -> Detection(RectF(0.25f, 0.25f, 0.75f, 0.75f), 0.5f, 0.25f, "center", "wall", 1.0f)
-            else -> detections.firstOrNull { it.zone != "center" }
+        val panX = when (lane) {
+            ClearLane.LEFT -> 0.25f
+            ClearLane.RIGHT -> 0.75f
+            else -> centerDet?.midX ?: 0.5f
         }
-
-        val panX = activeDet?.midX ?: 0.5f
         if (dist != null && dist in 0f..BEEP_MAX_CM) {
             val tt = ((dist - BEEP_MIN_CM) / (BEEP_MAX_CM - BEEP_MIN_CM)).coerceIn(0f, 1f)
             val interval = BEEP_FAST_MS + (tt * (BEEP_SLOW_MS - BEEP_FAST_MS)).toLong()
@@ -1114,36 +1170,30 @@ private fun evaluateWarningsAndBeeps(detections: List<Detection>) {
             }
         }
 
+        // Depth-first walking guidance: YOLO stays quiet unless M7 / voice asks.
         if (currentMode == 1 || currentMode == 5) {
-            val uncertain = activeDet == null && hits > 0
-            if (!uncertain && !isSpeaking) {
-                val phrase = if (activeDet != null) {
-                    val objName = if (activeDet.label == "wall") t("wall", "جدار") else activeDet.label
-                    val posPhrase = when (activeDet.zone) {
-                        "left" -> t("$objName on the left", "$objName على يسارك")
-                        "right" -> t("$objName on the right", "$objName على يمينك")
-                        else -> t("$objName ahead", "$objName أمامك")
-                    }
-                    val distPhrase = if (dist != null && dist > 0f) {
-                        val cm = dist.roundToInt()
-                        if (speechLang == "ar") "، المسافة $cm سم" else ", $cm cm"
-                    } else ""
-                    val avoidPhrase = when (activeDet.zone) {
-                        "left" -> t(", turn right", "، اتجه يميناً")
-                        "right" -> t(", turn left", "، اتجه يساراً")
-                        else -> {
-                            val hasLeft = detections.any { it.zone == "left" }
-                            val hasRight = detections.any { it.zone == "right" }
-                            when {
-                                !hasRight -> t(", turn right", "، اتجه يميناً")
-                                !hasLeft -> t(", turn left", "، اتجه يساراً")
-                                else -> t(", stop and turn around", "، توقف واستدر")
-                            }
-                        }
-                    }
-                    "$posPhrase$distPhrase$avoidPhrase"
-                } else if (!connected) t("Distance sensor not connected", "حساس المسافة غير متصل")
-                else t("Path clear", "الطريق خالي")
+            if (!isSpeaking) {
+                val distPhrase = if (dist != null && dist > 0f) {
+                    val cm = dist.roundToInt()
+                    if (speechLang == "ar") "، $cm سم" else ", $cm cm"
+                } else ""
+
+                val phrase = when {
+                    isVeryCloseSurface && lane == ClearLane.BLOCKED ->
+                        t("Stop, blocked ahead$distPhrase", "توقف، الطريق مسدود أمامك$distPhrase")
+                    lane == ClearLane.LEFT ->
+                        t("Left is clearer$distPhrase", "اليسار أوضح$distPhrase")
+                    lane == ClearLane.RIGHT ->
+                        t("Right is clearer$distPhrase", "اليمين أوضح$distPhrase")
+                    lane == ClearLane.BLOCKED ->
+                        t("Ahead is tight, check sides$distPhrase", "الطريق ضيق أمامك، انتبه للجانبين$distPhrase")
+                    hits >= CONFIRM_HITS && centerDet != null ->
+                        t("Obstacle ahead$distPhrase", "عائق أمامك$distPhrase")
+                    !connected && depthEstimator == null ->
+                        t("Distance sensor not connected", "حساس المسافة غير متصل")
+                    else ->
+                        t("Path clear", "الطريق خالي")
+                }
 
                 val sinceMs = now - lastSpokenMs
                 if ((phrase != lastPhrase && sinceMs >= CHANGE_MIN_GAP_MS) || sinceMs >= SPEAK_INTERVAL_MS) {
@@ -1186,7 +1236,7 @@ private fun evaluateWarningsAndBeeps(detections: List<Detection>) {
     }
 
     private fun applyButtonMode(rawMode: Int) {
-        val mode = when (rawMode) { 1, 2, 3, 4, 5 -> rawMode; else -> ((rawMode - 1).mod(5)) + 1 }
+        val mode = when (rawMode) { 1, 2, 3, 4, 5, 7 -> rawMode; else -> 1 }
         handler.removeCallbacks(returnToBaseRunnable)
         currentMode = mode
         if (mode == 1 || mode == 4) baseMode = mode
@@ -1199,11 +1249,12 @@ private fun evaluateWarningsAndBeeps(detections: List<Detection>) {
             2 -> { announceLocationAndNearestSpot(); handler.postDelayed(returnToBaseRunnable, RETURN_TO_BASE_MS) }
             3 -> { saveCurrentSpot(); handler.postDelayed(returnToBaseRunnable, RETURN_TO_BASE_MS) }
             4 -> speakNow(t("Beeps only mode", "وضع التنبيهات الصوتية فقط"), force = true)
-            else -> {
+            5 -> {
                 val target = navTargetLabel ?: savedSpots.lastOrNull()?.name
                 if (target != null) startNavigation(target)
                 else speakNow(t("Navigation mode. Say navigate to a place.", "وضع الملاحة. قل وديني إلى مكان."), force = true)
             }
+            7 -> { announceObjectsAhead(); handler.postDelayed(returnToBaseRunnable, RETURN_TO_BASE_MS) }
         }
     }
 
@@ -1214,6 +1265,7 @@ private fun evaluateWarningsAndBeeps(detections: List<Detection>) {
             val spotSummary = savedSpots.lastOrNull()?.let { " | Saved: ${it.name}" } ?: ""
             hudText.text = buildString {
                 append("BLE: $connectionState | Dist: $distanceText | $modeText$spotSummary")
+                append("\nDepth $depthModelStatus (${depthInferMs.toInt()} ms): Lane=${latestClearLane.name}")
                 append("\nYOLO $modelName (${inferMs.toInt()} ms): $detSummary | $voiceStatusText")
                 if (interpreter == null && lastModelError != null) append("\nErr: $lastModelError")
                 append("\n$gpsText")
@@ -1288,18 +1340,18 @@ private fun evaluateWarningsAndBeeps(detections: List<Detection>) {
     }
 
     @SuppressLint("MissingPermission")
-private fun enableNotifications(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
-    g.setCharacteristicNotification(characteristic, true)
-    val descriptor = characteristic.getDescriptor(CCCD_UUID) ?: return
-    if (Build.VERSION.SDK_INT >= 33) {
-        g.writeDescriptor(descriptor, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
-    } else {
-        @Suppress("DEPRECATION")
-        descriptor.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-        @Suppress("DEPRECATION")
-        g.writeDescriptor(descriptor)
+    private fun enableNotifications(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
+        g.setCharacteristicNotification(characteristic, true)
+        val descriptor = characteristic.getDescriptor(CCCD_UUID) ?: return
+        if (Build.VERSION.SDK_INT >= 33) {
+            g.writeDescriptor(descriptor, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+        } else {
+            @Suppress("DEPRECATION")
+            descriptor.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+            @Suppress("DEPRECATION")
+            g.writeDescriptor(descriptor)
+        }
     }
-}
 
     private fun handleCharacteristic(uuid: UUID, bytes: ByteArray) {
         when (uuid) {
