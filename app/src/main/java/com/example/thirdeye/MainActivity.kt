@@ -127,8 +127,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         } else {
             listOf("yolo26s.tflite", "yolov8s.tflite", "yolov8n.tflite")
         }
-        private const val DEPTH_MODEL_ASSET = "depth_anything_v2_small.tflite"
-        private const val DEPTH_INTERVAL_MS = 650L
+        private const val DEPTH_MODEL_ASSET = "midas_small_256_fp16.tflite"
+        private const val DEPTH_INTERVAL_MS = 10000L
 
         private const val LABELS_FILE = "labels.txt"
         private const val IMG_SIZE = 416
@@ -533,27 +533,45 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 override fun onEndOfSpeech() { listeningForVoice = false }
                 override fun onError(error: Int) {
                     listeningForVoice = false
+                    handler.removeCallbacks(restartVoiceRunnable)
+                    if (!active) {
+                        voiceStatusText = "Voice: paused"
+                        updateHud()
+                        return
+                    }
                     voiceStatusText = "Voice: retry ($error)"
                     val delayMs = when (error) {
                         SpeechRecognizer.ERROR_CLIENT,
                         SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
                             clientErrorStreak++
-                            recreateSpeechRecognizer()
-                            minOf(20000L, 4000L * clientErrorStreak)
+                            if (clientErrorStreak >= 3) {
+                                voiceStatusText = "Voice: backoff ($error)"
+                                updateHud()
+                                handler.postDelayed(restartVoiceRunnable, 5000L)
+                                return
+                            }
+                            if (clientErrorStreak == 2) {
+                                recreateSpeechRecognizer()
+                            }
+                            minOf(4000L, 1000L * clientErrorStreak)
                         }
                         SpeechRecognizer.ERROR_NO_MATCH,
                         SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
                             clientErrorStreak = 0
-                            flipVoiceLocale()
                             1200L
                         }
+                        SpeechRecognizer.ERROR_AUDIO,
+                        SpeechRecognizer.ERROR_SERVER,
+                        SpeechRecognizer.ERROR_NETWORK -> {
+                            clientErrorStreak++
+                            minOf(6000L, 1500L * clientErrorStreak)
+                        }
                         else -> {
-                            flipVoiceLocale()
-                            1800L
+                            clientErrorStreak++
+                            minOf(6000L, 2000L * clientErrorStreak)
                         }
                     }
                     updateHud()
-                    handler.removeCallbacks(restartVoiceRunnable)
                     handler.postDelayed(restartVoiceRunnable, delayMs)
                 }
                 override fun onResults(results: Bundle?) {
@@ -573,10 +591,28 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
     }
 
+    private fun forceStartVoiceListening() {
+        handler.removeCallbacks(restartVoiceRunnable)
+        if (tts?.isSpeaking == true || isSpeaking) {
+            tts?.stop()
+            isSpeaking = false
+        }
+        listeningForVoice = false
+        clientErrorStreak = 0
+        runOnUiThread {
+            try {
+                speechRecognizer?.cancel()
+            } catch (_: Throwable) {
+            }
+            handler.postDelayed({ startVoiceCommandListening() }, 150L)
+        }
+    }
+
     @SuppressLint("MissingPermission")
     private fun startVoiceCommandListening() {
         if (!active || isSpeaking || listeningForVoice || !hasAudioPermission()) return
         runOnUiThread {
+            if (!active || isSpeaking || listeningForVoice) return@runOnUiThread
             try {
                 setupSpeechRecognizerIfNeeded()
                 val sr = speechRecognizer ?: return@runOnUiThread
@@ -592,10 +628,14 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 sr.startListening(intent)
             } catch (e: Exception) {
                 listeningForVoice = false
+                clientErrorStreak++
                 recreateSpeechRecognizer()
                 voiceStatusText = "Voice err: ${e.message}"
                 updateHud()
-                handler.postDelayed(restartVoiceRunnable, 2000L)
+                if (active) {
+                    handler.removeCallbacks(restartVoiceRunnable)
+                    handler.postDelayed(restartVoiceRunnable, minOf(6000L, 2000L * clientErrorStreak))
+                }
             }
         }
     }
@@ -806,7 +846,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         checkAndStart()
         if (hasCameraPermission()) startCamera()
         if (hasLocationPermission()) startLocationUpdates()
-        if (active && !isSpeaking && hasAudioPermission()) startVoiceCommandListening()
+        if (active && hasAudioPermission()) forceStartVoiceListening()
     }
 
     override fun onPause() {
@@ -883,7 +923,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
         startCamera()
         startLocationUpdates()
-        if (!isSpeaking) startVoiceCommandListening()
+        if (hasAudioPermission()) forceStartVoiceListening()
         val adapter = btAdapter
         if (adapter == null || !adapter.isEnabled) {
             connectionState = "Bluetooth is OFF.\nTurn it on to connect."
@@ -945,12 +985,12 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun scheduleDepthIfDue(uprightBitmap: Bitmap) {
+        if (currentMode != 1 && currentMode != 5) return
         val estimator = depthEstimator ?: return
         val now = SystemClock.elapsedRealtime()
         if (now - lastDepthRunMs < DEPTH_INTERVAL_MS) return
         if (!depthBusy.compareAndSet(false, true)) return
 
-        lastDepthRunMs = now
         val snap = uprightBitmap.copy(Bitmap.Config.ARGB_8888, false)
         depthExecutor.execute {
             try {
@@ -964,6 +1004,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 Log.e("ThirdEye", "Depth inference failed", t)
             } finally {
                 snap.recycle()
+                lastDepthRunMs = SystemClock.elapsedRealtime()
                 depthBusy.set(false)
             }
         }

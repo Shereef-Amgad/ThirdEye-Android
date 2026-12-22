@@ -19,7 +19,7 @@ enum class ClearLane {
 
 class DepthEstimator(
     context: Context,
-    assetName: String = "depth_anything_v2_small.tflite"
+    assetName: String = "midas_small_256_fp16.tflite"
 ) : AutoCloseable {
 
     private var interpreter: Interpreter? = null
