@@ -44,7 +44,11 @@ class DepthEstimator(
                 afd.declaredLength
             )
             val opts = Interpreter.Options().apply {
-                numThreads = 4
+                numThreads = 2
+                try {
+                    setUseXNNPACK(true)
+                } catch (_: Throwable) {
+                }
             }
             interpreter = Interpreter(mapped, opts)
         }
