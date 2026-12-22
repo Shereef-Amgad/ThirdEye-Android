@@ -440,19 +440,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         return bar
     }
 
-    private fun refreshControls() {
-        val defs = listOf(1, 2, 3, 4, 5, 7)
-        runOnUiThread {
-            modeButtons.forEachIndexed { i, b ->
-                val modeVal = defs.getOrElse(i) { i + 1 }
-                b.setBackgroundColor(if (currentMode == modeVal) 0xFF2E7D32.toInt() else 0xFF424242.toInt())
-            }
-            if (::langButton.isInitialized) {
-                langButton.text = if (speechLang == "ar") "اللغة: العربية  |  tap for English" else "Language: English  |  اضغط للعربية"
-            }
-        }
-    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -774,7 +761,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun speakNow(text: String, force: Boolean = false, urgent: Boolean = false) {
-        if (!force && speechPaused) return refreshControls
         if (!force && currentMode == 4) return
         if (!force && !urgent && speechPaused) return
         val engine = tts ?: return
