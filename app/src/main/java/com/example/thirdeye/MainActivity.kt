@@ -35,6 +35,11 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.view.KeyEvent
 import android.os.ParcelUuid
 import android.os.SystemClock
 import android.speech.RecognitionListener
@@ -160,6 +165,14 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         private const val BEEP_MIN_CM = 30.0f
         private const val BEEP_SLOW_MS = 700L
         private const val BEEP_FAST_MS = 160L
+        private const val BLOCKED_REPEAT_MS = 3500L
+        private const val SIDE_MIN_AREA = 0.03f
+        private const val SIDE_CONFIRM_HITS = 2
+        private const val SPEECH_PAUSE_AUTO_RESUME_MS = 60_000L
+        private const val DARK_LUMA = 55f
+        private const val TORCH_RETEST_MS = 45_000L
+        private const val WIDE_ZOOM_TARGET = 0.5f
+        private const val SENSOR_WARN_EVERY_MS = 30_000L
 
         private val VOICE_LOCALES = listOf("en-US", "ar-EG")
     }
@@ -169,6 +182,27 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private lateinit var hudText: TextView
     private lateinit var langButton: Button
     private val modeButtons = mutableListOf<Button>()
+        private lateinit var talkButton: Button
+    private lateinit var lightButton: Button
+    private var camera: androidx.camera.core.Camera? = null
+    @Volatile private var speechPaused = false
+    private var speechPausedAtMs = 0L
+    @Volatile private var speakingUrgentUntil = 0L
+    private var lastBlockedSpokenMs = 0L
+    private var lastSensorWarnMs = 0L
+    private var lastSpokenSaved = ""
+    private val recentLeftHits = ArrayDeque<Boolean>()
+    private val recentRightHits = ArrayDeque<Boolean>()
+    private var torchMode = 0            // 0 = auto, 1 = on, 2 = off
+    private var torchOn = false
+    private var torchTesting = false
+    private var torchTestEndMs = 0L
+    private var nextTorchTestMs = 0L
+    private var darkSinceMs = 0L
+    @Volatile private var lastLuma = 0f
+    private var zoomText = "Zoom: --"
+    private var lastBatteryCheckMs = 0L
+    private var batteryWarned = false
 
     private val handler = Handler(Looper.getMainLooper())
     private val analysisExecutor = Executors.newSingleThreadExecutor()
@@ -250,6 +284,13 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     ).map { norm(it) }
     private val kwWhere = listOf("where am i", "my location", "gps", "coordinates", "انا فين", "موقعي", "مكاني").map { norm(it) }
     private val kwLastSpot = listOf("last spot", "saved spot", "my spot", "اخر مكان", "المكان المحفوظ").map { norm(it) }
+        private val kwStop = listOf("stop", "quiet", "silence", "pause", "shut up", "اسكت", "وقف", "كفايه", "سكوت").map { norm(it) }
+    private val kwContinue = listOf("continue", "resume", "go on", "talk again", "كمل", "استمر", "تابع").map { norm(it) }
+    private val kwTorchOn = listOf("flashlight on", "torch on", "light on", "turn on the light", "شغل الكشاف", "شغل الفلاش", "افتح الفلاش").map { norm(it) }
+    private val kwTorchOff = listOf("flashlight off", "torch off", "light off", "turn off the light", "اطفي الكشاف", "اطفي الفلاش", "اقفل الفلاش").map { norm(it) }
+    private val kwTorchAuto = listOf("flashlight auto", "light auto", "auto light", "فلاش اوتوماتيك", "الفلاش تلقائي").map { norm(it) }
+    private val kwRepeat = listOf("repeat", "say again", "what did you say", "كرر", "قول تاني").map { norm(it) }
+    private val kwBattery = listOf("battery", "البطارية").map { norm(it) }
     private val navPrefixes = listOf(
         "navigate to", "take me to", "directions to", "route to", "go to",
         "وديني الى", "وديني", "خدني الى", "خدني", "وصلني الى", "وصلني",
@@ -266,7 +307,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
     }
     private val restartVoiceRunnable = Runnable {
-        if (active && !isSpeaking && hasAudioPermission()) {
+        if (active && canListenNow() && hasAudioPermission()) {
             startVoiceCommandListening()
         }
     }
@@ -373,7 +414,28 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(50)).apply { setMargins(dp(3), dp(4), dp(3), dp(3)) }
             setOnClickListener { setSpeechLanguage(if (speechLang == "ar") "en" else "ar") }
         }
+                val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        talkButton = Button(this).apply {
+            isAllCaps = false
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            contentDescription = "Stop or continue talking"
+            layoutParams = LinearLayout.LayoutParams(0, dp(64), 2f).apply { setMargins(dp(3), dp(4), dp(3), dp(3)) }
+            setOnClickListener { toggleSpeechPause() }
+        }
+        lightButton = Button(this).apply {
+            isAllCaps = false
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(0xFF6D4C41.toInt())
+            contentDescription = "Flashlight mode"
+            layoutParams = LinearLayout.LayoutParams(0, dp(64), 1f).apply { setMargins(dp(3), dp(4), dp(3), dp(3)) }
+            setOnClickListener { cycleTorchMode() }
+        }
+        row2.addView(talkButton)
+        row2.addView(lightButton)
         bar.addView(scroll)
+        bar.addView(row2)
         bar.addView(langButton)
         return bar
     }
@@ -494,13 +556,233 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         addressSummary = null
         currentLocation?.let { reverseGeocodeAsync(it) }
     }
+        // ---------- Item 1: stop / continue talking ----------
+    private fun pauseSpeech() {
+        speechPaused = true
+        speechPausedAtMs = SystemClock.elapsedRealtime()
+        try { tts?.stop() } catch (_: Throwable) {}
+        isSpeaking = false
+        playSpatialTone(600, 90, 0.5f)                       // short beep = "I stopped talking"
+        refreshControls(); updateHud()
+        handler.removeCallbacks(restartVoiceRunnable)
+        handler.postDelayed(restartVoiceRunnable, 300L)       // so you can talk right away
+    }
 
-    private fun speakNow(text: String, force: Boolean = false) {
+    private fun resumeSpeech() {
+        speechPaused = false
+        lastPhrase = ""
+        lastSpokenMs = 0L
+        playSpatialTone(900, 70, 0.5f)
+        refreshControls(); updateHud()
+        speakNow(t("Okay", "تمام"), force = true)
+    }
+
+    private fun toggleSpeechPause() { if (speechPaused) resumeSpeech() else pauseSpeech() }
+
+    private fun headphonesConnected(): Boolean = try {
+        (getSystemService(AUDIO_SERVICE) as AudioManager)
+            .getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
+                it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                it.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+            }
+    } catch (_: Throwable) { false }
+
+    // With earphones the mic cannot hear the TTS, so listening while it talks is safe.
+    private fun canListenNow() = !isSpeaking || headphonesConnected()
+
+    // Long-press Volume Down = stop talking and listen. Long-press Volume Up = continue.
+    // A short press still changes the volume.
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP) {
+            event?.startTracking()
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyLongPress(keyCode: Int, event: KeyEvent?): Boolean = when (keyCode) {
+        KeyEvent.KEYCODE_VOLUME_DOWN -> { pauseSpeech(); true }
+        KeyEvent.KEYCODE_VOLUME_UP -> { resumeSpeech(); true }
+        else -> super.onKeyLongPress(keyCode, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+        if ((keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP) &&
+            ((event?.flags ?: 0) and KeyEvent.FLAG_CANCELED_LONG_PRESS) == 0
+        ) {
+            (getSystemService(AUDIO_SERVICE) as AudioManager).adjustStreamVolume(
+                AudioManager.STREAM_MUSIC,
+                if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER,
+                AudioManager.FLAG_SHOW_UI
+            )
+            return true
+        }
+        return super.onKeyUp(keyCode, event)
+    }
+
+    // ---------- Item 3: flashlight ----------
+    private fun setTorch(on: Boolean) {
+        val cam = camera ?: return
+        if (!cam.cameraInfo.hasFlashUnit()) return
+        torchOn = on
+        try { cam.cameraControl.enableTorch(on) } catch (_: Throwable) {}
+        refreshControls()
+    }
+
+    private fun setTorchMode(mode: Int) {
+        torchMode = mode
+        torchTesting = false
+        darkSinceMs = 0L
+        when (mode) {
+            1 -> setTorch(true)
+            2 -> setTorch(false)
+            else -> nextTorchTestMs = SystemClock.elapsedRealtime() + TORCH_RETEST_MS
+        }
+        refreshControls()
+        speakNow(
+            when (mode) {
+                1 -> t("Flashlight on", "تم تشغيل الفلاش")
+                2 -> t("Flashlight off", "تم إطفاء الفلاش")
+                else -> t("Flashlight automatic", "الفلاش تلقائي")
+            }, force = true
+        )
+    }
+
+    private fun cycleTorchMode() = setTorchMode((torchMode + 1) % 3)
+
+    private fun sampleLuma(bmp: Bitmap): Float {
+        val stepX = max(1, bmp.width / 16)
+        val stepY = max(1, bmp.height / 16)
+        var sum = 0.0
+        var n = 0
+        var y = stepY / 2
+        while (y < bmp.height) {
+            var x = stepX / 2
+            while (x < bmp.width) {
+                val p = bmp.getPixel(x, y)
+                sum += 0.299 * ((p shr 16) and 0xFF) + 0.587 * ((p shr 8) and 0xFF) + 0.114 * (p and 0xFF)
+                n++
+                x += stepX
+            }
+            y += stepY
+        }
+        return if (n == 0) 0f else (sum / n).toFloat()
+    }
+
+    // Dark for 2.5 s -> light on. While it is on, every 45 s it switches off for 1.5 s to
+    // check whether the room is still dark (the light itself would otherwise hide the answer).
+    private fun updateTorchFromFrame(bmp: Bitmap) {
+        val luma = sampleLuma(bmp)
+        lastLuma = luma
+        if (torchMode != 0) return
+        val now = SystemClock.elapsedRealtime()
+        if (torchTesting) {
+            if (now >= torchTestEndMs) {
+                torchTesting = false
+                nextTorchTestMs = now + TORCH_RETEST_MS
+                setTorch(luma < DARK_LUMA * 1.4f)
+            }
+            return
+        }
+        if (!torchOn) {
+            if (luma < DARK_LUMA) {
+                if (darkSinceMs == 0L) darkSinceMs = now
+                if (now - darkSinceMs >= 2500L) {
+                    darkSinceMs = 0L
+                    nextTorchTestMs = now + TORCH_RETEST_MS
+                    setTorch(true)
+                    speakNow(t("It is dark, light on", "المكان مظلم، تم تشغيل الفلاش"))
+                }
+            } else darkSinceMs = 0L
+        } else if (now >= nextTorchTestMs) {
+            torchTesting = true
+            torchTestEndMs = now + 1500L
+            setTorch(false)
+        }
+    }
+
+    // ---------- Item 5: 0.5x wide view ----------
+    private fun applyWideZoom() {
+        val cam = camera ?: return
+        val live = cam.cameraInfo.zoomState
+        live.observe(this, object : androidx.lifecycle.Observer<androidx.camera.core.ZoomState> {
+            override fun onChanged(value: androidx.camera.core.ZoomState) {
+                live.removeObserver(this)
+                val minZ = value.minZoomRatio
+                val target = max(minZ, WIDE_ZOOM_TARGET)
+                try { cam.cameraControl.setZoomRatio(target) } catch (_: Throwable) {}
+                zoomText = if (minZ < 0.99f) "Zoom ${"%.1f".format(Locale.US, target)}x"
+                           else "Zoom 1.0x (no wide lens via zoom)"
+                updateHud()
+            }
+        })
+    }
+
+    // ---------- Item 6: upgrades ----------
+    @Suppress("DEPRECATION")
+    private fun vibrateWarning() {
+        try {
+            val v = getSystemService(VIBRATOR_SERVICE) as? Vibrator ?: return
+            if (Build.VERSION.SDK_INT >= 26) v.vibrate(VibrationEffect.createOneShot(250, VibrationEffect.DEFAULT_AMPLITUDE))
+            else v.vibrate(250)
+        } catch (_: Throwable) {}
+    }
+
+    private fun batteryPercent(): Int =
+        (getSystemService(BATTERY_SERVICE) as android.os.BatteryManager)
+            .getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY)
+
+    private fun announceBattery() {
+        val p = batteryPercent()
+        speakNow(t("Battery $p percent", "البطارية $p بالمئة"), force = true)
+    }
+
+    private fun checkBattery(tick: Long) {
+        if (tick - lastBatteryCheckMs < 60_000L) return
+        lastBatteryCheckMs = tick
+        val p = batteryPercent()
+        if (p in 1..15 && !batteryWarned) {
+            batteryWarned = true
+            speakNow(t("Low battery, $p percent", "البطارية منخفضة $p بالمئة"), urgent = true)
+        }
+        if (p > 25) batteryWarned = false
+    }
+        private fun refreshControls() {
+        val defs = listOf(1, 2, 3, 4, 5, 7)
+        runOnUiThread {
+            modeButtons.forEachIndexed { i, b ->
+                val modeVal = defs.getOrElse(i) { i + 1 }
+                b.setBackgroundColor(if (currentMode == modeVal) 0xFF2E7D32.toInt() else 0xFF424242.toInt())
+            }
+            if (::langButton.isInitialized) {
+                langButton.text = if (speechLang == "ar") "اللغة: العربية  |  tap for English" else "Language: English  |  اضغط للعربية"
+            }
+            if (::talkButton.isInitialized) {
+                talkButton.text = if (speechPaused) "▶ CONTINUE / كمّل" else "■ STOP TALKING / وقف"
+                talkButton.setBackgroundColor(if (speechPaused) 0xFFC62828.toInt() else 0xFF2E7D32.toInt())
+            }
+            if (::lightButton.isInitialized) {
+                lightButton.text = when (torchMode) {
+                    1 -> "Light: ON"
+                    2 -> "Light: OFF"
+                    else -> if (torchOn) "Light: AUTO (on)" else "Light: AUTO"
+                }
+            }
+        }
+    }
+
+    private fun speakNow(text: String, force: Boolean = false, urgent: Boolean = false) {
+        if (!force && speechPaused) return refreshControls
         if (!force && currentMode == 4) return
+        if (!force && !urgent && speechPaused) return
         val engine = tts ?: return
         if (!ttsReady) return
+        lastSpokenSaved = text
         handler.removeCallbacks(restartVoiceRunnable)
-        stopVoiceCommandListening()
+        if (!headphonesConnected()) stopVoiceCommandListening()
+        if (urgent) speakingUrgentUntil = SystemClock.elapsedRealtime() + 2500L
         isSpeaking = true
         engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, "thirdeye_${System.currentTimeMillis()}")
     }
@@ -527,7 +809,13 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     voiceStatusText = "Voice: listening (${voiceTag()})"
                     updateHud()
                 }
-                override fun onBeginningOfSpeech() {}
+                                override fun onBeginningOfSpeech() {
+                    // barge-in: you started talking, so the voice stops (urgent warnings are not cut off)
+                    if (isSpeaking && headphonesConnected() && SystemClock.elapsedRealtime() > speakingUrgentUntil) {
+                        try { tts?.stop() } catch (_: Throwable) {}
+                        isSpeaking = false
+                    }
+                }
                 override fun onRmsChanged(rmsdB: Float) {}
                 override fun onBufferReceived(buffer: ByteArray?) {}
                 override fun onEndOfSpeech() { listeningForVoice = false }
@@ -610,9 +898,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     @SuppressLint("MissingPermission")
     private fun startVoiceCommandListening() {
-        if (!active || isSpeaking || listeningForVoice || !hasAudioPermission()) return
+        if (!active || !canListenNow() || listeningForVoice || !hasAudioPermission()) return
         runOnUiThread {
-            if (!active || isSpeaking || listeningForVoice) return@runOnUiThread
+            if (!active || !canListenNow() || listeningForVoice) return@runOnUiThread
             try {
                 setupSpeechRecognizerIfNeeded()
                 val sr = speechRecognizer ?: return@runOnUiThread
@@ -677,7 +965,14 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
         val all = norm(matches.joinToString(" "))
         if (all.isBlank()) return false
-        return when {
+                return when {
+            hit(all, kwStop) -> { pauseSpeech(); true }
+            hit(all, kwContinue) -> { resumeSpeech(); true }
+            hit(all, kwTorchOff) -> { setTorchMode(2); true }
+            hit(all, kwTorchAuto) -> { setTorchMode(0); true }
+            hit(all, kwTorchOn) -> { setTorchMode(1); true }
+            hit(all, kwRepeat) -> { speakNow(lastSpokenSaved.ifBlank { t("Nothing to repeat", "لا يوجد ما أكرره") }, force = true); true }
+            hit(all, kwBattery) -> { announceBattery(); true }
             hit(all, kwWhatAhead) -> { applyButtonMode(7); true }
             hit(all, kwLangArabic) -> { setSpeechLanguage("ar"); true }
             hit(all, kwLangEnglish) -> { setSpeechLanguage("en"); true }
@@ -946,7 +1241,10 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     .build()
                 analysis.setAnalyzer(analysisExecutor) { processCameraFrame(it) }
                 cameraProvider.unbindAll()
-                cameraProvider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
+                camera = cameraProvider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
+                applyWideZoom()
+                torchOn = false
+                if (torchMode == 1) setTorch(true)
             } catch (e: Exception) {
                 connectionState = "Camera error: ${e.message}"
                 updateHud()
@@ -966,7 +1264,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     if (it != rawBitmap) rawBitmap.recycle()
                 }
             } else rawBitmap
-
+            updateTorchFromFrame(uprightBitmap)
             scheduleDepthIfDue(uprightBitmap)
 
             val scaledBitmap = Bitmap.createScaledBitmap(uprightBitmap, IMG_SIZE, IMG_SIZE, true)
@@ -1183,66 +1481,95 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
     }
 
+        private fun pushHit(q: ArrayDeque<Boolean>, v: Boolean) {
+        q.addLast(v)
+        while (q.size > CONFIRM_WINDOW) q.removeFirst()
+    }
+
     private fun evaluateWarningsAndBeeps(detections: List<Detection>) {
         val now = System.currentTimeMillis()
+        val tick = SystemClock.elapsedRealtime()
+        if (speechPaused && tick - speechPausedAtMs > SPEECH_PAUSE_AUTO_RESUME_MS) resumeSpeech()
+        checkBattery(tick)
+
         val dist = distanceCm
         val lane = latestClearLane
-        val isVeryCloseSurface = dist != null && dist in 0f..WALL_DIST_CM
+        val veryClose = dist != null && dist in 0f..WALL_DIST_CM     // wall, door, person right in front
+        val closeAhead = dist != null && dist in 0f..URGENT_CM
 
         val centerDet = detections.firstOrNull { it.zone == "center" }
         val confirmedClose = dist != null && dist < CLOSE_DIST_CM
         val centerValid = centerDet != null && (confirmedClose || centerDet.areaFrac >= CENTER_ALONE_MIN_AREA)
 
-        recentCenterHits.addLast(centerValid || isVeryCloseSurface || lane == ClearLane.BLOCKED)
-        while (recentCenterHits.size > CONFIRM_WINDOW) recentCenterHits.removeFirst()
+        pushHit(recentCenterHits, centerValid || veryClose || lane == ClearLane.BLOCKED)
+        pushHit(recentLeftHits, detections.any { it.zone == "left" && it.areaFrac >= SIDE_MIN_AREA })
+        pushHit(recentRightHits, detections.any { it.zone == "right" && it.areaFrac >= SIDE_MIN_AREA })
         val hits = recentCenterHits.count { it }
+        val leftObs = recentLeftHits.count { it } >= SIDE_CONFIRM_HITS
+        val rightObs = recentRightHits.count { it } >= SIDE_CONFIRM_HITS
+        val farAhead = centerDet != null && !centerValid
 
-        val panX = when (lane) {
-            ClearLane.LEFT -> 0.25f
-            ClearLane.RIGHT -> 0.75f
-            else -> centerDet?.midX ?: 0.5f
-        }
-        if (dist != null && dist in 0f..BEEP_MAX_CM) {
-            val tt = ((dist - BEEP_MIN_CM) / (BEEP_MAX_CM - BEEP_MIN_CM)).coerceIn(0f, 1f)
-            val interval = BEEP_FAST_MS + (tt * (BEEP_SLOW_MS - BEEP_FAST_MS)).toLong()
-            if (now - lastBeepMs >= interval) {
-                lastBeepMs = now
-                playSpatialTone(if (dist < URGENT_CM) 1320 else 880, 70, panX)
-            }
+        // Never suggest a side that has an obstacle on it
+        val effLane = when {
+            lane == ClearLane.LEFT && leftObs -> ClearLane.CENTER
+            lane == ClearLane.RIGHT && rightObs -> ClearLane.CENTER
+            else -> lane
         }
 
-        // Depth-first walking guidance: YOLO stays quiet unless M7 / voice asks.
-        if (currentMode == 1 || currentMode == 5) {
-            if (!isSpeaking) {
-                val distPhrase = if (dist != null && dist > 0f) {
-                    val cm = dist.roundToInt()
-                    if (speechLang == "ar") "، $cm سم" else ", $cm cm"
-                } else ""
+        val notes = ArrayList<String>()
+        when {
+            leftObs && rightObs -> notes.add(t("obstacles on both sides", "عوائق على الجانبين"))
+            leftObs -> notes.add(t("obstacle on the left", "عائق على اليسار"))
+            rightObs -> notes.add(t("obstacle on the right", "عائق على اليمين"))
+        }
+        if (farAhead) notes.add(t("something far ahead", "شيء بعيد أمامك"))
+        val noteText = notes.joinToString(t(" and ", " و"))
+        val butNote = if (noteText.isEmpty()) "" else t(", but $noteText", "، لكن $noteText")
+        val alsoNote = if (noteText.isEmpty()) "" else t(", also $noteText", "، وأيضا $noteText")
 
-                val phrase = when {
-                    isVeryCloseSurface && lane == ClearLane.BLOCKED ->
-                        t("Stop, blocked ahead$distPhrase", "توقف، الطريق مسدود أمامك$distPhrase")
-                    lane == ClearLane.LEFT ->
-                        t("Left is clearer$distPhrase", "اليسار أوضح$distPhrase")
-                    lane == ClearLane.RIGHT ->
-                        t("Right is clearer$distPhrase", "اليمين أوضح$distPhrase")
-                    lane == ClearLane.BLOCKED ->
-                        t("Ahead is tight, check sides$distPhrase", "الطريق ضيق أمامك، انتبه للجانبين$distPhrase")
-                    hits >= CONFIRM_HITS && centerDet != null ->
-                        t("Obstacle ahead$distPhrase", "عائق أمامك$distPhrase")
-                    !connected && depthEstimator == null ->
-                        t("Distance sensor not connected", "حساس المسافة غير متصل")
-                    else ->
-                        t("Path clear", "الطريق خالي")
-                }
+        val distPhrase = if (dist != null && dist > 0f) {
+            val cm = dist.roundToInt()
+            if (speechLang == "ar") "، $cm سم" else ", $cm cm"
+        } else ""
 
-                val sinceMs = now - lastSpokenMs
-                if ((phrase != lastPhrase && sinceMs >= CHANGE_MIN_GAP_MS) || sinceMs >= SPEAK_INTERVAL_MS) {
-                    lastSpokenMs = now
-                    lastPhrase = phrase
-                    speakNow(phrase)
-                }
+        if (currentMode != 1 && currentMode != 5) return
+
+        // Ultrasonic safety: very close means blocked, whatever the depth model or YOLO say
+        if (veryClose) {
+            if (tick - lastBlockedSpokenMs >= BLOCKED_REPEAT_MS) {
+                lastBlockedSpokenMs = tick
+                lastSpokenMs = now
+                lastPhrase = "blocked"
+                vibrateWarning()
+                speakNow(t("Path blocked ahead$distPhrase", "الطريق مسدود أمامك$distPhrase"), urgent = true)
             }
+            return
+        }
+
+        // The ultrasonic sensor is what catches walls and doors, so tell the user if it is gone
+        if (!connected && tick - lastSensorWarnMs >= SENSOR_WARN_EVERY_MS) {
+            lastSensorWarnMs = tick
+            speakNow(t("Distance sensor not connected. Walls and doors may not be detected.",
+                "حساس المسافة غير متصل. قد لا يتم اكتشاف الجدران والأبواب."))
+            return
+        }
+
+        if (isSpeaking) return
+        val phrase = when {
+            closeAhead -> t("Obstacle close ahead$distPhrase", "عائق قريب أمامك$distPhrase") + alsoNote
+            effLane == ClearLane.LEFT -> t("Left is clearer$distPhrase", "اليسار أوضح$distPhrase")
+            effLane == ClearLane.RIGHT -> t("Right is clearer$distPhrase", "اليمين أوضح$distPhrase")
+            effLane == ClearLane.BLOCKED -> t("Ahead is tight, check sides$distPhrase", "الطريق ضيق أمامك، انتبه للجانبين$distPhrase") + alsoNote
+            hits >= CONFIRM_HITS && centerDet != null -> t("Obstacle ahead$distPhrase", "عائق أمامك$distPhrase") + alsoNote
+            !connected -> t("Camera sees no obstacle", "الكاميرا لا ترى عائقا") + butNote
+            else -> t("Path clear", "الطريق خالي") + butNote
+        }
+
+        val sinceMs = now - lastSpokenMs
+        if ((phrase != lastPhrase && sinceMs >= CHANGE_MIN_GAP_MS) || sinceMs >= SPEAK_INTERVAL_MS) {
+            lastSpokenMs = now
+            lastPhrase = phrase
+            speakNow(phrase)
         }
     }
 
@@ -1299,7 +1626,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun updateHud() {
+        private fun updateHud() {
         runOnUiThread {
             val topObj = latestDetections.firstOrNull()
             val detSummary = topObj?.let { "${it.label} (${it.zone}, ${(it.conf * 100).toInt()}%)" } ?: "none"
@@ -1308,6 +1635,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 append("BLE: $connectionState | Dist: $distanceText | $modeText$spotSummary")
                 append("\nDepth $depthModelStatus (${depthInferMs.toInt()} ms): Lane=${latestClearLane.name}")
                 append("\nYOLO $modelName (${inferMs.toInt()} ms): $detSummary | $voiceStatusText")
+                append("\n$zoomText | Light ${lastLuma.toInt()} ${if (torchOn) "(torch on)" else ""} | ${if (speechPaused) "SPEECH PAUSED" else "speech on"}")
                 if (interpreter == null && lastModelError != null) append("\nErr: $lastModelError")
                 append("\n$gpsText")
                 if (addressSummary != null) append(" — $addressSummary")
