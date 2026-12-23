@@ -30,6 +30,11 @@ import android.location.LocationManager
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.media.MediaPlayer
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -100,6 +105,15 @@ data class SavedSpot(
     val lon: Double
 )
 
+private val arabicNames: Map<String, String> = (
+    "person=شخص,bicycle=دراجة,car=سيارة,motorcycle=موتوسيكل,bus=أتوبيس,truck=شاحنة,traffic light=إشارة مرور,stop sign=علامة قف," +
+    "bench=دكة,cat=قطة,dog=كلب,backpack=شنطة ظهر,handbag=شنطة يد,suitcase=شنطة سفر,bottle=زجاجة,cup=كوب,bowl=طبق," +
+    "chair=كرسي,couch=كنبة,potted plant=زرع,bed=سرير,dining table=ترابيزة,toilet=تواليت,tv=تلفزيون,laptop=لابتوب," +
+    "cell phone=موبايل,sink=حوض,refrigerator=ثلاجة,book=كتاب,clock=ساعة"
+).split(",").associate { it.substringBefore("=") to it.substringAfter("=") }
+
+private fun arabicLabel(english: String): String = arabicNames[english] ?: english
+
 private fun norm(s: String): String {
     val sb = StringBuilder()
     for (ch in s.lowercase(Locale.ROOT)) {
@@ -133,7 +147,13 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             listOf("yolo26s.tflite", "yolov8s.tflite", "yolov8n.tflite")
         }
         private const val DEPTH_MODEL_ASSET = "midas_small_256_fp16.tflite"
-        private const val DEPTH_INTERVAL_MS = 10000L
+        private const val DEPTH_INTERVAL_MS = 700L
+        private const val DEPTH_STALE_MS = 4000L
+
+        // ---- You can change these ----
+        private const val STOP_CM = 100f          // spoken "Path blocked"
+        private const val WALL_SOUND_CM = 30f     // your own sound (res/raw/wall_alert.mp3)
+        private const val TILT_MIN_DEG = 10f      // camera should point at least this far down
 
         private const val LABELS_FILE = "labels.txt"
         private const val IMG_SIZE = 416
@@ -153,7 +173,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         private const val WALL_DIST_CM = 45.0f
         private const val CLOSE_DIST_CM = 150.0f
-        private const val URGENT_CM = 80.0f
+        private const val URGENT_CM = 150.0f
 
         private const val SPEAK_INTERVAL_MS = 2600L
         private const val CHANGE_MIN_GAP_MS = 2200L
@@ -202,6 +222,18 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     @Volatile private var lastLuma = 0f
     private var zoomText = "Zoom: --"
     private var lastBatteryCheckMs = 0L
+    private var hudHidden = false
+    private var controlsBar: View? = null
+    private var wallPlayer: MediaPlayer? = null
+    private var lastWallSoundMs = 0L
+    private var stopReadings = 0
+    @Volatile private var lastDepthResultMs = 0L
+    @Volatile private var lastSeenLabel: String? = null
+    @Volatile private var lastSeenMs = 0L
+    private var flatSinceMs = 0L
+    private var lastTiltSpokenMs = 0L
+    private var voicePitch = 1.0f
+    private var voiceRate = 1.0f
     private var batteryWarned = false
 
     private val handler = Handler(Looper.getMainLooper())
@@ -289,6 +321,13 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private val kwTorchOn = listOf("flashlight on", "torch on", "light on", "turn on the light", "شغل الكشاف", "شغل الفلاش", "افتح الفلاش").map { norm(it) }
     private val kwTorchOff = listOf("flashlight off", "torch off", "light off", "turn off the light", "اطفي الكشاف", "اطفي الفلاش", "اقفل الفلاش").map { norm(it) }
     private val kwTorchAuto = listOf("flashlight auto", "light auto", "auto light", "فلاش اوتوماتيك", "الفلاش تلقائي").map { norm(it) }
+    // Whole phrase only, so "mode one" or "spot one" do not stop the voice
+    private val stopExact = setOf("one", "1", "won", "stop", "stop talking", "quiet", "pause", "silence", "shut up", "كفايه", "سكوت", "واحد", "١", "وقف", "اسكت").map { norm(it) }.toSet()
+    private val kwHide = listOf("hide screen", "hide hud", "camera only", "mode 8", "mode eight", "وضع 8", "اخفي الشاشه").map { norm(it) }
+    private val kwShow = listOf("show screen", "show hud", "اظهر الشاشه").map { norm(it) }
+    private val kwVoice = listOf("change voice", "another voice", "غير الصوت").map { norm(it) }
+    private val kwFaster = listOf("speak faster", "talk faster", "اسرع").map { norm(it) }
+    private val kwSlower = listOf("speak slower", "talk slower", "ابطا").map { norm(it) }
     private val kwRepeat = listOf("repeat", "say again", "what did you say", "كرر", "قول تاني").map { norm(it) }
     private val kwBattery = listOf("battery", "البطارية").map { norm(it) }
     private val navPrefixes = listOf(
@@ -390,7 +429,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             Triple(3, "M3\nSave", "Mode 3, save spot"),
             Triple(4, "M4\nBeeps", "Mode 4, beeps only"),
             Triple(5, "M5\nNav", "Mode 5, directions"),
-            Triple(7, "M7\nAhead", "Mode 7, what is in front of me")
+            Triple(7, "M7\nAhead", "Mode 7, what is in front of me"),
+            Triple(8, "M8\nHide", "Mode 8, hide the screen text")
         )
         for ((mode, label, desc) in defs) {
             val b = Button(this).apply {
@@ -466,7 +506,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         root.addView(previewView)
         root.addView(overlayView)
         root.addView(hudText)
-        root.addView(buildControls())
+        root.addView(buildControls().also { controlsBar = it })
+        overlayView.setOnClickListener { if (hudHidden) setHudHidden(false) }
         setContentView(root)
         refreshControls()
 
@@ -495,6 +536,15 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         val engine = tts ?: return false
         val locale = if (speechLang == "ar") Locale.forLanguageTag("ar") else Locale.US
         val r = engine.setLanguage(locale)
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        voicePitch = prefs.getFloat("pitch", 1.0f)
+        voiceRate = prefs.getFloat("rate", 1.0f)
+        try {
+            val saved = prefs.getString("voice_$speechLang", null)
+            offlineVoices().firstOrNull { it.name == saved }?.let { engine.voice = it }
+        } catch (_: Throwable) {}
+        engine.setPitch(voicePitch)
+        engine.setSpeechRate(voiceRate)
         return r != TextToSpeech.LANG_MISSING_DATA && r != TextToSpeech.LANG_NOT_SUPPORTED
     }
 
@@ -737,7 +787,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (p > 25) batteryWarned = false
     }
         private fun refreshControls() {
-        val defs = listOf(1, 2, 3, 4, 5, 7)
+        val defs = listOf(1, 2, 3, 4, 5, 7, 8)
         runOnUiThread {
             modeButtons.forEachIndexed { i, b ->
                 val modeVal = defs.getOrElse(i) { i + 1 }
@@ -795,13 +845,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     voiceStatusText = "Voice: listening (${voiceTag()})"
                     updateHud()
                 }
-                                override fun onBeginningOfSpeech() {
-                    // barge-in: you started talking, so the voice stops (urgent warnings are not cut off)
-                    if (isSpeaking && headphonesConnected() && SystemClock.elapsedRealtime() > speakingUrgentUntil) {
-                        try { tts?.stop() } catch (_: Throwable) {}
-                        isSpeaking = false
-                    }
-                }
+                                override fun onBeginningOfSpeech() {}
                 override fun onRmsChanged(rmsdB: Float) {}
                 override fun onBufferReceived(buffer: ByteArray?) {}
                 override fun onEndOfSpeech() { listeningForVoice = false }
@@ -859,7 +903,10 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     handler.removeCallbacks(restartVoiceRunnable)
                     handler.postDelayed(restartVoiceRunnable, 900L)
                 }
-                override fun onPartialResults(partialResults: Bundle?) {}
+                override fun onPartialResults(partialResults: Bundle?) {
+                    val first = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: return
+                    if (!speechPaused && isStopWord(first)) pauseSpeech()
+                }
                 override fun onEvent(eventType: Int, params: Bundle?) {}
             })
         }
@@ -893,7 +940,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE, VOICE_LOCALES[voiceLocaleIdx])
-                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                     putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
                 }
                 listeningForVoice = true
@@ -949,10 +996,15 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 return true
             }
         }
+        if (matches.any { isStopWord(it) }) { if (!speechPaused) pauseSpeech(); return true }
         val all = norm(matches.joinToString(" "))
         if (all.isBlank()) return false
+        if (hit(all, kwHide)) { setHudHidden(true); return true }
+        if (hit(all, kwShow)) { setHudHidden(false); return true }
+        if (hit(all, kwVoice)) { nextVoice(); return true }
+        if (hit(all, kwFaster)) { changeRate(0.15f); return true }
+        if (hit(all, kwSlower)) { changeRate(-0.15f); return true }
                 return when {
-            hit(all, kwStop) -> { pauseSpeech(); true }
             hit(all, kwContinue) -> { resumeSpeech(); true }
             hit(all, kwTorchOff) -> { setTorchMode(2); true }
             hit(all, kwTorchAuto) -> { setTorchMode(0); true }
@@ -977,7 +1029,14 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         val distPartEn = distanceCm?.takeIf { it > 0f }?.let { ", about ${it.roundToInt()} centimeters" } ?: ""
         val distPartAr = distanceCm?.takeIf { it > 0f }?.let { "، حوالي ${it.roundToInt()} سم" } ?: ""
         if (dets.isEmpty()) {
-            speakNow(t("Nothing clear detected ahead$distPartEn", "لا يوجد جسم واضح أمامي$distPartAr"), force = true)
+            val last = lastSeenLabel
+            if (last == null) {
+                speakNow(t("There is no object$distPartEn", "لا يوجد جسم$distPartAr"), force = true)
+            } else {
+                val secs = (SystemClock.elapsedRealtime() - lastSeenMs) / 1000
+                speakNow(t("There is no object now. The last object you were looking at was $last, $secs seconds ago$distPartEn",
+                    "لا يوجد جسم الآن. آخر شيء كان ${arabicLabel(last)}، منذ $secs ثانية$distPartAr"), force = true)
+            }
             return
         }
         val top = dets.take(3)
@@ -995,7 +1054,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 "right" -> "على اليمين"
                 else -> "أمامك"
             }
-            "${det.label} $zoneAr"
+            "${arabicLabel(det.label)} $zoneAr"
         }
         speakNow(t("I see $summaryEn$distPartEn", "أرى $summaryAr$distPartAr"), force = true)
     }
@@ -1124,6 +1183,10 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     override fun onResume() {
         super.onResume()
+        val sm = getSystemService(SENSOR_SERVICE) as SensorManager
+        (sm.getDefaultSensor(Sensor.TYPE_GRAVITY) ?: sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER))?.let {
+            sm.registerListener(tiltListener, it, SensorManager.SENSOR_DELAY_NORMAL)
+        }
         checkAndStart()
         if (hasCameraPermission()) startCamera()
         if (hasLocationPermission()) startLocationUpdates()
@@ -1132,12 +1195,14 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     override fun onPause() {
         super.onPause()
+        (getSystemService(SENSOR_SERVICE) as SensorManager).unregisterListener(tiltListener)
         handler.removeCallbacks(restartVoiceRunnable)
         stopLocationUpdates()
         stopVoiceCommandListening()
     }
 
     override fun onDestroy() {
+        wallPlayer?.release(); wallPlayer = null
         active = false
         handler.removeCallbacks(beepTickerRunnable)
         handler.removeCallbacksAndMessages(null)
@@ -1240,7 +1305,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun processCameraFrame(imageProxy: ImageProxy) {
         try {
-            val interp = interpreter ?: return
             val t0 = System.nanoTime()
             val rawBitmap = Bitmap.createBitmap(imageProxy.width, imageProxy.height, Bitmap.Config.ARGB_8888)
             rawBitmap.copyPixelsFromBuffer(imageProxy.planes[0].buffer)
@@ -1253,12 +1317,21 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             updateTorchFromFrame(uprightBitmap)
             scheduleDepthIfDue(uprightBitmap)
 
+            val interp = interpreter
+            if (interp == null) {
+                uprightBitmap.recycle()
+                evaluateWarningsAndBeeps(emptyList())
+                updateHud()
+                return
+            }
+
             val scaledBitmap = Bitmap.createScaledBitmap(uprightBitmap, IMG_SIZE, IMG_SIZE, true)
             if (scaledBitmap != uprightBitmap) uprightBitmap.recycle()
             fillNchwBuffer(scaledBitmap)
             scaledBitmap.recycle()
             val detections = runYoloInference(interp)
             latestDetections = detections
+            detections.maxByOrNull { it.areaFrac }?.let { lastSeenLabel = it.label; lastSeenMs = SystemClock.elapsedRealtime() }
             inferMs = (System.nanoTime() - t0) / 1_000_000f
             evaluateWarningsAndBeeps(detections)
             overlayView.updateDetections(detections)
@@ -1281,6 +1354,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 val d0 = System.nanoTime()
                 val lane = estimator.findClearLane(snap)
                 latestClearLane = lane
+                lastDepthResultMs = SystemClock.elapsedRealtime()
                 depthInferMs = (System.nanoTime() - d0) / 1_000_000f
                 depthModelStatus = "ok"
             } catch (t: Throwable) {
@@ -1479,8 +1553,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         checkBattery(tick)
 
         val dist = distanceCm
-        val lane = latestClearLane
-        val veryClose = dist != null && dist in 0f..WALL_DIST_CM     // wall, door, person right in front
+        val lane = if (tick - lastDepthResultMs <= DEPTH_STALE_MS) latestClearLane else ClearLane.CENTER
+        val veryClose = dist != null && dist in 0f..STOP_CM
         val closeAhead = dist != null && dist in 0f..URGENT_CM
 
         val centerDet = detections.firstOrNull { it.zone == "center" }
@@ -1520,17 +1594,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         if (currentMode != 1 && currentMode != 5) return
 
-        // Ultrasonic safety: very close means blocked, whatever the depth model or YOLO say
-        if (veryClose) {
-            if (tick - lastBlockedSpokenMs >= BLOCKED_REPEAT_MS) {
-                lastBlockedSpokenMs = tick
-                lastSpokenMs = now
-                lastPhrase = "blocked"
-                vibrateWarning()
-                speakNow(t("Path blocked ahead$distPhrase", "الطريق مسدود أمامك$distPhrase"), urgent = true)
-            }
-            return
-        }
+        // "Path blocked" is spoken by checkWall(), straight from the sensor
+        if (veryClose) return
 
         // The ultrasonic sensor is what catches walls and doors, so tell the user if it is gone
         if (!connected && tick - lastSensorWarnMs >= SENSOR_WARN_EVERY_MS) {
@@ -1551,11 +1616,101 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             else -> t("Path clear", "الطريق خالي") + butNote
         }
 
+        // Speak when the message changes (ignoring the number). Do not repeat "clear".
+        val key = phrase.filterNot { it.isDigit() }
         val sinceMs = now - lastSpokenMs
-        if ((phrase != lastPhrase && sinceMs >= CHANGE_MIN_GAP_MS) || sinceMs >= SPEAK_INTERVAL_MS) {
+        val calm = effLane == ClearLane.CENTER && !closeAhead && hits < CONFIRM_HITS
+        if ((key != lastPhrase && sinceMs >= CHANGE_MIN_GAP_MS) || (!calm && sinceMs >= 9000L)) {
             lastSpokenMs = now
-            lastPhrase = phrase
+            lastPhrase = key
             speakNow(phrase)
+        }
+    }
+
+    private fun isStopWord(raw: String): Boolean = norm(raw).trim().trimEnd('.', '!', '?') in stopExact
+
+    /** Runs on every sensor reading, even if the camera or the AI models fail. */
+    private fun checkWall() {
+        val dist = distanceCm
+        if (dist == null || dist <= 0f) { stopReadings = 0; return }
+        val tick = SystemClock.elapsedRealtime()
+        stopReadings = if (dist <= STOP_CM) stopReadings + 1 else 0
+        if (stopReadings < 2) return          // ignore a single false echo
+
+        if (dist <= WALL_SOUND_CM && tick - lastWallSoundMs >= 3000L) {
+            lastWallSoundMs = tick
+            vibrateWarning()
+            if (playWallSound()) return
+        }
+        if ((currentMode == 1 || currentMode == 5) && tick - lastBlockedSpokenMs >= BLOCKED_REPEAT_MS) {
+            lastBlockedSpokenMs = tick
+            lastPhrase = "blocked"
+            vibrateWarning()
+            speakNow(t("Stop. Path blocked ahead, ${dist.roundToInt()} centimeters", "توقف. الطريق مسدود أمامك، ${dist.roundToInt()} سم"), urgent = true)
+        }
+    }
+
+    /** Plays res/raw/wall_alert if you added one. Returns false if there is no such file. */
+    private fun playWallSound(): Boolean {
+        val id = resources.getIdentifier("wall_alert", "raw", packageName)
+        if (id == 0) return false
+        return try {
+            if (wallPlayer == null) wallPlayer = MediaPlayer.create(this, id)
+            tts?.stop()
+            isSpeaking = false
+            wallPlayer?.let { it.seekTo(0); it.start() } != null
+        } catch (_: Throwable) { false }
+    }
+
+    private fun setHudHidden(hidden: Boolean) {
+        runOnUiThread {
+            hudHidden = hidden
+            val v = if (hidden) View.GONE else View.VISIBLE
+            hudText.visibility = v
+            controlsBar?.visibility = v
+            overlayView.showBoxes = !hidden
+            overlayView.invalidate()
+            speakNow(if (hidden) t("Camera only. Tap to show the screen", "الكاميرا فقط") else t("Screen shown", "تم إظهار الشاشة"), force = true)
+        }
+    }
+
+    private fun offlineVoices() = tts?.voices.orEmpty()
+        .filter { it.locale.language == (if (speechLang == "ar") "ar" else "en") && !it.isNetworkConnectionRequired && "notInstalled" !in it.features }
+        .sortedBy { it.name }
+
+    private fun nextVoice() {
+        val engine = tts ?: return
+        val list = try { offlineVoices() } catch (_: Throwable) { emptyList() }
+        if (list.size < 2) {
+            speakNow(t("No other voice is installed", "لا يوجد صوت آخر مثبت"), force = true)
+            return
+        }
+        val next = list[(list.indexOfFirst { it.name == engine.voice?.name } + 1) % list.size]
+        engine.voice = next
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putString("voice_$speechLang", next.name).apply()
+        speakNow(t("This is the new voice", "هذا هو الصوت الجديد"), force = true)
+    }
+
+    private fun changeRate(by: Float) {
+        voiceRate = (voiceRate + by).coerceIn(0.7f, 1.9f)
+        tts?.setSpeechRate(voiceRate)
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putFloat("rate", voiceRate).apply()
+        speakNow(t("Speed changed", "تم تغيير السرعة"), force = true)
+    }
+
+    // Uses the phone's motion sensor to tell the user when the camera misses low obstacles
+    private val tiltListener = object : SensorEventListener {
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+        override fun onSensorChanged(event: SensorEvent) {
+            val x = event.values[0].toDouble(); val y = event.values[1].toDouble(); val z = event.values[2].toDouble()
+            val downDeg = Math.toDegrees(Math.atan2(z, Math.sqrt(x * x + y * y))).toFloat()
+            val now = SystemClock.elapsedRealtime()
+            if (downDeg >= TILT_MIN_DEG || (currentMode != 1 && currentMode != 5)) { flatSinceMs = 0L; return }
+            if (flatSinceMs == 0L) flatSinceMs = now
+            if (now - flatSinceMs >= 4000L && now - lastTiltSpokenMs >= 30_000L && !isSpeaking) {
+                lastTiltSpokenMs = now
+                speakNow(t("Tilt the phone down a little", "ميل الموبايل لتحت شوية"))
+            }
         }
     }
 
@@ -1590,6 +1745,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun applyButtonMode(rawMode: Int) {
+        if (rawMode == 8) { setHudHidden(!hudHidden); return }
         val mode = when (rawMode) { 1, 2, 3, 4, 5, 7 -> rawMode; else -> 1 }
         handler.removeCallbacks(returnToBaseRunnable)
         currentMode = mode
@@ -1716,6 +1872,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 if (!sensorOk || raw == 0xFFFF) { distanceCm = null; distanceText = "No reading" }
                 else { val cm = raw / 10.0f; distanceCm = cm; distanceText = String.format("%.1f cm", cm) }
                 updateHud()
+                runOnUiThread { checkWall() }
             }
             BUTTON_UUID -> if (bytes.isNotEmpty()) { val mode = bytes[0].toInt() and 0xFF; runOnUiThread { applyButtonMode(mode) } }
         }
@@ -1733,6 +1890,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
 class DetectionOverlayView(context: Context) : View(context) {
     private var detections: List<Detection> = emptyList()
+    var showBoxes = true
     private val boxPaint = Paint().apply { color = Color.GREEN; style = Paint.Style.STROKE; strokeWidth = 5f }
     private val textBgPaint = Paint().apply { color = 0xCC000000.toInt(); style = Paint.Style.FILL }
     private val textPaint = Paint().apply { color = Color.WHITE; textSize = 36f; isAntiAlias = true }
@@ -1740,7 +1898,7 @@ class DetectionOverlayView(context: Context) : View(context) {
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val w = width.toFloat(); val h = height.toFloat()
-        if (w <= 0f || h <= 0f) return
+        if (w <= 0f || h <= 0f || !showBoxes) return
         for (det in detections) {
             val left = det.rectNorm.left * w; val top = det.rectNorm.top * h; val right = det.rectNorm.right * w; val bottom = det.rectNorm.bottom * h
             boxPaint.color = if (det.zone == "center") Color.RED else Color.GREEN
