@@ -45,10 +45,7 @@ class DepthEstimator(
             )
             val opts = Interpreter.Options().apply {
                 numThreads = 2
-                try {
-                    setUseXNNPACK(true)
-                } catch (_: Throwable) {
-                }
+                try { setUseXNNPACK(true) } catch (_: Throwable) {}
             }
             interpreter = Interpreter(mapped, opts)
         }
@@ -60,7 +57,6 @@ class DepthEstimator(
         inputShape = inTensor.shape().copyOf()
         inputType = inTensor.dataType()
 
-        // Support both NCHW [1, 3, H, W] and NHWC [1, H, W, 3]
         if (inputShape.size == 4 && inputShape[1] == 3) {
             isNchw = true
             inputHeight = inputShape[2]
@@ -101,9 +97,7 @@ class DepthEstimator(
             }
 
             fillInputBuffer(scaled)
-            if (scaled !== bitmap) {
-                scaled.recycle()
-            }
+            if (scaled !== bitmap) scaled.recycle()
 
             val outBuffer = allocateOutputBuffer()
             synchronized(interp) {
@@ -198,30 +192,39 @@ class DepthEstimator(
             .order(ByteOrder.nativeOrder())
     }
 
+    private fun trimmedMean(values: MutableList<Double>): Double {
+        if (values.isEmpty()) return 0.0
+        values.sort()
+        val trim = (values.size * 0.15).toInt()
+        val start = trim.coerceAtMost(values.size - 1)
+        val end = (values.size - trim).coerceAtLeast(start + 1)
+        var sum = 0.0
+        for (i in start until end) sum += values[i]
+        return sum / (end - start)
+    }
+
     private fun computeClearLaneFromOutput(outBuffer: ByteBuffer): ClearLane {
         val h = when (outputShape.size) {
-            3 -> outputShape[1]
-            4 -> outputShape[1]
+            3, 4 -> outputShape[1]
             2 -> outputShape[0]
             else -> return ClearLane.CENTER
         }
         val w = when (outputShape.size) {
-            3 -> outputShape[2]
-            4 -> outputShape[2]
+            3, 4 -> outputShape[2]
             2 -> outputShape[1]
             else -> return ClearLane.CENTER
         }
         if (h <= 0 || w <= 0) return ClearLane.CENTER
 
-        // Sample the lower-middle walking band (avoiding top sky/ceiling)
-        val yStart = (h * 0.45f).toInt().coerceIn(0, h - 1)
-        val yEnd = (h * 0.90f).toInt().coerceIn(yStart + 1, h)
-        val stepY = maxOf(1, (yEnd - yStart) / 24)
+        // Lower-middle walking band (ignores sky/ceiling, captures floor & torso obstacles)
+        val yStart = (h * 0.40f).toInt().coerceIn(0, h - 1)
+        val yEnd = (h * 0.88f).toInt().coerceIn(yStart + 1, h)
+        val stepY = maxOf(1, (yEnd - yStart) / 28)
         val stepX = maxOf(1, w / 48)
 
-        var leftSum = 0.0; var leftCnt = 0
-        var centerSum = 0.0; var centerCnt = 0
-        var rightSum = 0.0; var rightCnt = 0
+        val leftVals = ArrayList<Double>()
+        val centerVals = ArrayList<Double>()
+        val rightVals = ArrayList<Double>()
 
         val floatView = if (outputType == DataType.FLOAT32) outBuffer.asFloatBuffer() else null
 
@@ -237,30 +240,31 @@ class DepthEstimator(
                 }
                 if (!v.isFinite()) continue
                 when {
-                    x < w / 3 -> { leftSum += v; leftCnt++ }
-                    x < (2 * w) / 3 -> { centerSum += v; centerCnt++ }
-                    else -> { rightSum += v; rightCnt++ }
+                    x < w / 3 -> leftVals.add(v)
+                    x < (2 * w) / 3 -> centerVals.add(v)
+                    else -> rightVals.add(v)
                 }
             }
         }
 
-        val leftAvg = if (leftCnt > 0) leftSum / leftCnt else 0.0
-        val centerAvg = if (centerCnt > 0) centerSum / centerCnt else 0.0
-        val rightAvg = if (rightCnt > 0) rightSum / rightCnt else 0.0
+        val leftAvg = trimmedMean(leftVals)
+        val centerAvg = trimmedMean(centerVals)
+        val rightAvg = trimmedMean(rightVals)
 
-        // Depth Anything outputs relative inverse depth (higher = closer) or metric depth;
-        // compare lane spread relative to center.
-        val maxSide = maxOf(leftAvg, rightAvg)
-        val minSide = minOf(leftAvg, rightAvg)
-        if (maxSide - minSide < 1e-4) return ClearLane.CENTER
+        // Check overall spread so uniform/flat frames don't trigger random turns
+        val maxAll = maxOf(leftAvg, centerAvg, rightAvg)
+        val minAll = minOf(leftAvg, centerAvg, rightAvg)
+        if (maxAll - minAll < 1e-4) return ClearLane.CENTER
 
-        // If center is notably higher than both sides, pick the lower side;
-        // if sides are much clearer than center, return LEFT/RIGHT.
+        // MiDaS outputs relative inverse depth (higher = closer, lower = farther/clearer)
+        val closeRatio = (maxAll - minAll) / maxOf(maxAll, 1e-4)
         return when {
-            centerAvg > leftAvg * 1.12 && centerAvg > rightAvg * 1.12 ->
+            // Very tight/close spread across center and both sides
+            centerAvg >= leftAvg * 1.10 && centerAvg >= rightAvg * 1.10 && closeRatio > 0.14 ->
                 if (leftAvg < rightAvg) ClearLane.LEFT else ClearLane.RIGHT
-            leftAvg < centerAvg * 0.90 && leftAvg <= rightAvg -> ClearLane.LEFT
-            rightAvg < centerAvg * 0.90 && rightAvg < leftAvg -> ClearLane.RIGHT
+            leftAvg < centerAvg * 0.88 && leftAvg <= rightAvg -> ClearLane.LEFT
+            rightAvg < centerAvg * 0.88 && rightAvg < leftAvg -> ClearLane.RIGHT
+            centerAvg > leftAvg * 1.25 && centerAvg > rightAvg * 1.25 -> ClearLane.BLOCKED
             else -> ClearLane.CENTER
         }
     }
