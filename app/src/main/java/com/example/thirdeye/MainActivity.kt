@@ -52,6 +52,10 @@ import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.location.Geocoder
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
@@ -67,6 +71,8 @@ import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
+import org.json.JSONArray
+import org.json.JSONObject
 import org.tensorflow.lite.Interpreter
 import java.io.FileInputStream
 import java.nio.ByteBuffer
@@ -94,6 +100,12 @@ data class Detection(
 
 private fun norm(s: String): String =
     s.lowercase(Locale.ROOT).replace(Regex("\\s+"), " ").trim()
+
+data class SavedSpot(
+    val name: String,
+    val lat: Double,
+    val lon: Double
+)
 
 class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
@@ -250,7 +262,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private val kwTorchOn = listOf("flashlight on", "torch on", "light on", "turn on the light").map { norm(it) }
     private val kwTorchOff = listOf("flashlight off", "torch off", "light off", "turn off the light").map { norm(it) }
     private val kwTorchAuto = listOf("flashlight auto", "light auto", "auto light").map { norm(it) }
-    private val stopExact = setOf("one", "1", "won", "stop", "stop talking", "quiet", "pause", "silence", "shut up")
+    private val stopExact = setOf("stop", "stop talking", "quiet", "pause", "silence", "shut up")
         .map { norm(it) }.toSet()
     private val kwHide = listOf("hide screen", "hide hud", "camera only", "mode 8", "mode eight").map { norm(it) }
     private val kwShow = listOf("show screen", "show hud").map { norm(it) }
@@ -940,9 +952,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private fun hasCameraPermission() = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
     private fun hasAudioPermission() = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
     private fun hasBlePermissions(): Boolean {
-        val list = if (Build.VERSION.SDK_INT >= 31) listOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
-        else listOf(Manifest.permission.ACCESS_FINE_LOCATION)
-        return list.all { ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED }
+        if (Build.VERSION.SDK_INT < 31) return true
+        return listOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+            .all { ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED }
     }
 
     private fun checkAndStart() {
